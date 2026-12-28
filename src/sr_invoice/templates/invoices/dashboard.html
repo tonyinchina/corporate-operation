@@ -2,6 +2,7 @@
 {% block title %}发票台账 · 公司运营管理系统{% endblock %}
 {% block styles %}
 <link rel="stylesheet" href="{{ url_for('invoices.static', filename='invoice.css') }}">
+<script src="{{ url_for('invoices.static', filename='dashboard.js') }}" defer></script>
 {% endblock %}
 {% macro edit_select(field, label, values, selected, labels=none) %}
 <select name="{{ field }}" aria-label="{{ label }}" form="invoice-edit-form" required>

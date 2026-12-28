@@ -105,16 +105,24 @@ class InvoiceAppTests(unittest.TestCase):
                 self.assertIn(b"<path ", asset.data)
 
         self.login()
-        portal = self.client.get("/").get_data(as_text=True)
+        portal_response = self.client.get("/")
+        self.assertNotIn("script-src", portal_response.headers["Content-Security-Policy"])
+        portal = portal_response.get_data(as_text=True)
         self.assertIn("<h1>管理中台</h1>", portal)
-        self.assertEqual(re.findall(r'class="module-link" href="([^"]+)"', portal)[0], "/invoices")
+        invoice_link = re.findall(r'class="module-link" href="([^"]+)"', portal)[0]
+        self.assertEqual(invoice_link, "/invoices")
         self.assertNotIn("扫描并导入", portal)
-        ledger = self.client.get("/invoices").get_data(as_text=True)
+        ledger_response = self.client.get(invoice_link)
+        self.assertEqual(ledger_response.status_code, 200)
+        self.assertIn("script-src 'self'", ledger_response.headers["Content-Security-Policy"])
+        ledger = ledger_response.get_data(as_text=True)
         self.assertIn("<h1>发票台账</h1>", ledger)
         self.assertIn('<a href="/">返回管理中台</a>', ledger)
         self.assertIn("/invoices/static/invoice.css", ledger)
         with self.client.get("/invoices/static/invoice.css") as stylesheet:
             self.assertEqual(stylesheet.status_code, 200)
+        with self.client.get("/invoices/static/dashboard.js") as script:
+            self.assertEqual(script.status_code, 200)
 
     def test_import_status_and_filter_persist_without_duplicates(self):
         path = self.add_invoice()

@@ -67,8 +67,10 @@ def create_app(
     def protect_responses(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        script_policy = "script-src 'self'; " if request.blueprint == "invoices" else ""
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; style-src 'self'; img-src 'self'; "
+            f"{script_policy}"
             "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
         )
         return response
