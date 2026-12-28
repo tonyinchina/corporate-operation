@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 .vscode/
+.DS_Store
 
 # Local credentials (keep the checked-in example safe to share).
 .env
@@ -16,6 +17,7 @@ __pycache__/
 /output/
 /template/
 /resource/
+/design/
 
 # Databases and Excel exports saved outside the default directories.
 *.db
