@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block title %}发票台账 · 公司运营管理系统{% endblock %}
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('invoices.static', filename='invoice.css') }}">
+{% endblock %}
+{% macro edit_select(field, label, values, selected, labels=none) %}
+<select name="{{ field }}" aria-label="{{ label }}" form="invoice-edit-form" required>
+  {% if selected not in values %}<option value="" selected disabled>请选择</option>{% endif %}
+  {% for value in values %}
+  <option value="{{ value }}"{% if selected == value %} selected{% endif %}>{{ labels[value] if labels else value }}</option>
+  {% endfor %}
+</select>
+{% endmacro %}
+{% block content %}
+<main>
+  <section class="hero">
+    <div class="shell hero-inner">
+      <div>
+        <p class="eyebrow"><a href="{{ url_for('portal') }}">返回管理中台</a></p>
+        <h1>发票台账</h1>
+        <p class="lead">导入本地发票，集中管理入账状态。</p>
+      </div>
+      <form method="post" action="{{ url_for('.scan', q=query, status=status, invoice_type=invoice_type) }}" class="import-form">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <button type="submit" class="primary">扫描并导入</button>
+        <p>上传归档：<code>{{ archive }}/</code></p>
+      </form>
+    </div>
+  </section>
+  <div class="shell workspace">
+    {% for message in get_flashed_messages() %}
+    <p class="notice" role="status">{{ message }}</p>
+    {% endfor %}
+    {% if error and edit_uid is none %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+    {% if local_batches %}
+    <section class="card upload-card" aria-labelledby="local-import-heading">
+      <h2 id="local-import-heading">待确认导入</h2>
+      <p class="muted">请逐张确认发票类型和发票类别。确认后按标准文件名归档，原文件不变。</p>
+      <ul>
+        {% for batch, kind, count in local_batches %}
+        <li><a href="{{ url_for('.review', batch=batch) }}">确认{{ invoice_types[kind] }}批次 {{ batch }}</a> · {{ count }} 个文件</li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+    <section class="card upload-card" aria-labelledby="upload-heading">
+      <h2 id="upload-heading">上传本地发票</h2>
+      <p class="muted" id="upload-help">支持单张、多张或整个文件夹（含子目录），可上传单页数电发票 PDF、JPG 和 PNG。识别后逐张分类，确认才入库。每批最多 200 个文件，单个文件不超过 20 MiB。</p>
+      <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload') }}">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <label>选择单张或多张发票<input type="file" name="files" accept=".pdf,.jpg,.jpeg,.png" multiple required aria-describedby="upload-help"></label>
+        <button type="submit" class="primary">识别文件</button>
+      </form>
+      <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload') }}">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <label>选择文件夹<input type="file" name="files" webkitdirectory multiple required aria-describedby="upload-help"></label>
+        <button type="submit" class="secondary">识别文件夹</button>
+      </form>
+    </section>
+    <dl class="stats" aria-label="发票统计">
+      <div class="card"><dt>全部发票</dt><dd>{{ total }}</dd></div>
+      <div class="card"><dt>待入账</dt><dd>{{ total - booked }}</dd></div>
+      <div class="card"><dt>已入账</dt><dd>{{ booked }}</dd></div>
+    </dl>
+    <section class="card register" aria-labelledby="invoice-heading">
+      <div class="register-head">
+        <div>
+          <h2 id="invoice-heading">发票列表</h2>
+          <p class="muted">显示 {{ invoices|length }} 张发票</p>
+        </div>
+        <form class="filters" method="get" action="{{ url_for('.dashboard') }}">
+          <label><span class="sr-only">搜索发票</span>
+            <input type="search" name="q" value="{{ query }}" placeholder="发票号码、销售方或发票类别">
+          </label>
+          <label><span class="sr-only">入账状态</span>
+            <select name="status">
+              <option value="all"{% if status == 'all' %} selected{% endif %}>全部状态</option>
+              <option value="pending"{% if status == 'pending' %} selected{% endif %}>待入账</option>
+              <option value="booked"{% if status == 'booked' %} selected{% endif %}>已入账</option>
+            </select>
+          </label>
+          <label><span class="sr-only">发票类型</span>
+            <select name="invoice_type">
+              <option value="all"{% if invoice_type == 'all' %} selected{% endif %}>全部类型</option>
+              {% for key, label in invoice_types.items() %}
+              <option value="{{ key }}"{% if invoice_type == key %} selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button type="submit" class="secondary">筛选</button>
+          {% if invoices %}<a class="secondary button-link" href="{{ url_for('.export', q=query, status=status, invoice_type=invoice_type) }}">导出 Excel</a>{% endif %}
+        </form>
+      </div>
+      {% if invoices %}
+      <div class="table-wrap" tabindex="0" role="region" aria-label="发票列表">
+        <table>
+          <thead><tr>
+            <th scope="col">发票号码</th><th scope="col">发票类别</th><th scope="col">发票类型</th><th scope="col">发票种类</th><th scope="col">开票日期</th><th scope="col">购买方</th><th scope="col">销售方</th>
+            <th scope="col" class="amount">价税合计</th><th scope="col">状态</th><th scope="col">操作</th>
+          </tr></thead>
+          <tbody>
+          {% for invoice in invoices %}
+          {% set editing = edit_uid == invoice.uid %}
+          {% set row_anchor = 'invoice-' ~ invoice.uid %}
+          <tr id="invoice-{{ invoice.uid }}">
+            <th scope="row">
+              <a class="invoice-number" href="{{ url_for('.original', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
+              <details>
+                <summary>明细</summary>
+                <ul>
+                  {% for detail in invoice.details %}
+                  <li>{{ detail.projects }}<br>税率 {{ detail.rate }}% · 金额 ¥{{ '{:,.2f}'.format(detail.amount) }} · 税额 ¥{{ '{:,.2f}'.format(detail.tax) }}</li>
+                  {% endfor %}
+                </ul>
+              </details>
+            </th>
+            <td>
+              {% if editing %}
+              {{ edit_select('category', '发票类别', options.category, edit_values.category) }}
+              <details class="category-add"{% if proposed_category is not none %} open{% endif %}>
+                <summary>新建类别</summary>
+                <label>新类别名称
+                  <input name="new_category" form="invoice-edit-form" maxlength="40" value="{{ proposed_category or '' }}">
+                </label>
+                <button class="secondary" type="submit" form="invoice-edit-form" name="action" value="add_category" formnovalidate>添加到选项</button>
+              </details>
+              {% else %}{{ invoice.category }}{% endif %}
+            </td>
+            <td>
+              {% if editing %}
+              {{ edit_select('invoice_type', '发票类型', options.invoice_type, edit_values.invoice_type, invoice_types) }}
+              {% else %}<span class="status">{{ invoice_types[invoice.invoice_type] }}</span>{% endif %}
+            </td>
+            <td>{% if editing %}{{ edit_select('kind', '发票种类', options.kind, edit_values.kind) }}{% else %}{{ invoice.kind }}{% endif %}</td>
+            <td class="numeric">{{ invoice.issued }}</td>
+            <td>{{ invoice.buyer or '未补录' }}<small class="muted tax-id" aria-label="购买方纳税人识别号：{{ invoice.buyer_id or '未填写' }}">{{ invoice.buyer_id or '—' }}</small></td>
+            <td>{{ invoice.seller }}<small class="muted tax-id" aria-label="销售方纳税人识别号：{{ invoice.seller_id or '未填写' }}">{{ invoice.seller_id or '—' }}</small></td>
+            <td class="amount">¥{{ '{:,.2f}'.format(invoice.gross) }}</td>
+            <td><span class="status">{{ '已入账' if invoice.booked else '待入账' }}</span></td>
+            <td>
+              {% if editing %}
+              {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+              <form id="invoice-edit-form" class="invoice-actions" method="post" action="{{ url_for('.edit_invoice', uid=invoice.uid, q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">
+                <input type="hidden" name="csrf" value="{{ session.csrf }}">
+                <button type="submit" name="action" value="save" class="primary">保存</button>
+                <a class="secondary button-link" href="{{ url_for('.dashboard', q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">取消</a>
+              </form>
+              {% else %}
+              <div class="invoice-actions">
+                <form method="post" action="{{ url_for('.change_status', uid=invoice.uid, q=query, status=status, invoice_type=invoice_type) }}">
+                  <input type="hidden" name="csrf" value="{{ session.csrf }}">
+                  <button class="secondary" type="submit" name="status" value="{{ 'pending' if invoice.booked else 'booked' }}">
+                    {{ '改为待入账' if invoice.booked else '标记已入账' }}
+                  </button>
+                </form>
+                <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
+              </div>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% elif total %}
+      <p class="empty">没有符合条件的发票。<a href="{{ url_for('.dashboard') }}">清除筛选</a></p>
+      {% else %}
+      <p class="empty">暂无发票。将 PDF 放到扫描目录，然后点击「扫描并导入」。</p>
+      {% endif %}
+    </section>
+  </div>
+</main>
+{% endblock %}

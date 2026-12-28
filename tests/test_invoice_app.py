@@ -1,0 +1,697 @@
+from collections import Counter
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
+import json
+from os import environ, link
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import unquote
+
+from openpyxl import load_workbook
+import pymupdf
+
+from app import create_app, load_env_file
+from src.sr_invoice import import_invoices as importer
+from src.sr_invoice.import_invoices import fingerprint
+from src.sr_invoice.invoice_db import connect, list_invoices
+from src.sr_invoice.recommend import recommend_category
+
+
+class LoadEnvFileTests(unittest.TestCase):
+    def test_reads_values_without_overriding_environment(self):
+        with TemporaryDirectory() as temporary:
+            env = Path(temporary) / ".env"
+            env.write_text('# comment\nADMIN_PASSWORD="a=b c"\nexport EXISTING=from-file\n', encoding="utf-8")
+            with patch.dict("os.environ", {"EXISTING": "from-env"}, clear=True):
+                load_env_file(env)
+                load_env_file(Path(temporary) / "missing.env")
+                self.assertEqual(environ["ADMIN_PASSWORD"], "a=b c")
+                self.assertEqual(environ["EXISTING"], "from-env")
+
+
+class InvoiceAppTests(unittest.TestCase):
+    number = "00000000000000000001"
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.folder = root / "invoice"
+        (self.folder / "expense").mkdir(parents=True)
+        (self.folder / "sales").mkdir()
+        self.database = root / "data" / "invoices.sqlite3"
+        self.archive = self.database.parent / "invoices"
+        self.selection_cache = root / "cache" / "invoice_selection.json"
+        self.app = create_app(self.database, self.folder, "test-password", selection_cache=self.selection_cache)
+        self.client = self.app.test_client()
+
+    def login_page(self):
+        page = self.client.get("/login").get_data(as_text=True)
+        return re.search(r'name="csrf" value="([^"]+)"', page)[1]
+
+    def login(self):
+        response = self.client.post("/login", data={
+            "username": "admin", "password": "test-password", "csrf": self.login_page(),
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/")
+        with self.client.session_transaction() as session:
+            return session["csrf"]
+
+    def add_invoice(self, invoice_type="expense", number=None):
+        number = number or self.number
+        path = self.folder / invoice_type / f"餐费_{number}.pdf"
+        path.write_bytes(number.encode())
+        return path
+
+    def uid(self, number=None):
+        number = number or self.number
+        return next(invoice["uid"] for invoice in list_invoices(self.database) if invoice["number"] == number)
+
+    def parsed_rows(self, data, number, category):
+        return [
+            ["", "false", number, "2026-04-05", "10", rate, tax, gross,
+             category, "测试项目", "测试销售方", "123", "数电票", "测试购买方", "913101147442153036"]
+            for rate, tax, gross in [("6", "0.6", "10.6"), ("3", "0.3", "10.3")]
+        ]
+
+    def test_only_authenticated_csrf_protected_requests_change_data(self):
+        self.assertEqual(self.client.get("/").location, "/login")
+        self.assertEqual(self.client.get("/invoices").location, "/login")
+        self.assertEqual(self.client.post("/import").location, "/login")
+        self.assertEqual(self.client.post("/login", data={
+            "username": "admin", "password": "incorrect", "csrf": self.login_page(),
+        }).status_code, 401)
+        csrf = self.login()
+        self.assertEqual(self.client.post("/import").status_code, 400)
+        self.assertEqual(self.client.post("/logout", data={"csrf": csrf}).location, "/login")
+        self.assertEqual(self.client.get("/").location, "/login")
+
+    def test_branded_login_opens_portal_with_invoice_management_first(self):
+        response = self.client.get("/login")
+        page = response.get_data(as_text=True)
+        self.assertIn("公司运营管理系统", page)
+        self.assertIn('lang="en">CORPORATE OPERATION MANAGEMENT SYSTEM', page)
+        self.assertIn("img-src 'self'", response.headers["Content-Security-Policy"])
+        for filename in ("brand-logo.svg", "brand-icon.svg"):
+            self.assertIn(f"/static/{filename}", page)
+            with self.client.get(f"/static/{filename}") as asset:
+                self.assertEqual(asset.status_code, 200)
+                self.assertEqual(asset.mimetype, "image/svg+xml")
+                self.assertIn(b"<path ", asset.data)
+
+        self.login()
+        portal = self.client.get("/").get_data(as_text=True)
+        self.assertIn("<h1>管理中台</h1>", portal)
+        self.assertEqual(re.findall(r'class="module-link" href="([^"]+)"', portal)[0], "/invoices")
+        self.assertNotIn("扫描并导入", portal)
+        ledger = self.client.get("/invoices").get_data(as_text=True)
+        self.assertIn("<h1>发票台账</h1>", ledger)
+        self.assertIn('<a href="/">返回管理中台</a>', ledger)
+        self.assertIn("/invoices/static/invoice.css", ledger)
+        with self.client.get("/invoices/static/invoice.css") as stylesheet:
+            self.assertEqual(stylesheet.status_code, 200)
+
+    def test_import_status_and_filter_persist_without_duplicates(self):
+        path = self.add_invoice()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
+            imported = self.client.post("/import", data={"csrf": csrf}, follow_redirects=True)
+            self.assertIn("新增 1 张发票", imported.get_data(as_text=True))
+            self.assertIn("20.90", imported.get_data(as_text=True))
+            changed = self.client.post(f"/invoices/{self.uid()}/status", data={"csrf": csrf, "status": "booked"})
+            self.assertEqual(changed.status_code, 303)
+            path.unlink()
+            self.client.post("/import", data={"csrf": csrf})
+            self.add_invoice()
+            self.client.post("/import", data={"csrf": csrf})
+            parse.assert_called_once()
+
+        reopened = create_app(self.database, self.folder, "test-password", selection_cache=self.selection_cache)
+        self.client = reopened.test_client()
+        csrf = self.login()
+        booked = self.client.get("/invoices?status=booked&q=测试销售方").get_data(as_text=True)
+        self.assertIn(self.number, booked)
+        self.assertIn("改为待入账", booked)
+        self.assertNotIn(self.number, self.client.get("/invoices?status=pending").get_data(as_text=True))
+        invoice, = list_invoices(self.database)
+        self.assertEqual(len(invoice["details"]), 2)
+        self.assertEqual(invoice["booked"], 1)
+        self.client.post(f"/invoices/{self.uid()}/status", data={"csrf": csrf, "status": "pending"})
+        self.assertEqual(list_invoices(self.database)[0]["booked"], 0)
+
+    def test_invalid_file_prevents_the_entire_batch_from_being_written(self):
+        self.add_invoice()
+        (self.folder / "sales" / "错误命名.pdf").touch()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
+            with self.assertLogs("app", level="WARNING"):
+                result = self.client.post("/import", data={"csrf": csrf})
+            parse.assert_called_once()
+        self.assertEqual(result.status_code, 422)
+        self.assertIn("sales/错误命名.pdf", result.get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database), [])
+
+    def test_scans_and_filters_both_types_and_preserves_filter_on_status_change(self):
+        sales_number = "00000000000000000002"
+        self.add_invoice()
+        self.add_invoice("sales", sales_number)
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
+            response = self.client.post("/import", data={"csrf": csrf}, follow_redirects=True)
+            self.assertIn("新增 2 张发票", response.get_data(as_text=True))
+            self.client.post("/import", data={"csrf": csrf})
+            self.assertEqual(parse.call_count, 2)
+
+        for kind, visible, hidden, label in [
+            ("expense", self.number, sales_number, "进项"),
+            ("sales", sales_number, self.number, "销项"),
+        ]:
+            page = self.client.get(f"/invoices?invoice_type={kind}&status=pending").get_data(as_text=True)
+            self.assertIn(visible, page)
+            self.assertNotIn(hidden, page)
+            self.assertIn(f'<span class="status">{label}</span>', page)
+            self.assertNotIn(f"（{kind}）", page)
+        changed = self.client.post(
+            f"/invoices/{self.uid(sales_number)}/status?invoice_type=sales",
+            data={"csrf": csrf, "status": "booked"}, follow_redirects=True,
+        )
+        self.assertIn("invoice_type=sales", changed.request.url)
+        self.assertNotIn(self.number, changed.get_data(as_text=True))
+
+    def test_same_invoice_in_both_categories_is_rejected_even_with_matching_hash(self):
+        self.add_invoice()
+        self.add_invoice("sales")
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
+            with self.assertLogs("app", level="WARNING"):
+                result = self.client.post("/import", data={"csrf": csrf})
+            parse.assert_called_once()
+        self.assertEqual(result.status_code, 422)
+        self.assertIn("不能重复归类", result.get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database), [])
+
+    def test_legacy_invoice_migrates_as_expense_without_changing_booked_status(self):
+        self.add_invoice()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+        self.client.post(f"/invoices/{self.uid()}/status", data={"csrf": csrf, "status": "booked"})
+        with connect(self.database) as db:
+            db.execute("ALTER TABLE invoices DROP COLUMN invoice_type")
+            db.execute("DROP INDEX invoices_uid")
+            db.execute("ALTER TABLE invoices DROP COLUMN uid")
+            db.execute("ALTER TABLE invoices DROP COLUMN buyer")
+            db.execute("ALTER TABLE invoices DROP COLUMN buyer_id")
+            rows = self.parsed_rows(b"", self.number, "餐费")
+            db.execute("UPDATE scanned_files SET published = ?, projects = ?", (
+                fingerprint(rows, include_buyer=False), fingerprint(rows, include_projects=True, include_buyer=False),
+            ))
+
+        self.client = create_app(
+            self.database, self.folder, "test-password", selection_cache=self.selection_cache,
+        ).test_client()
+        csrf = self.login()
+        self.assertEqual(list_invoices(self.database)[0]["buyer"], "")
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+            parse.assert_called_once()
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+            parse.assert_called_once()
+        invoice, = list_invoices(self.database)
+        self.assertEqual(invoice["invoice_type"], "expense")
+        self.assertEqual(invoice["booked"], 1)
+        self.assertRegex(invoice["uid"], r"^[0-9A-F]{16}$")
+        self.assertEqual(len(invoice["details"]), 2)
+        self.assertEqual((invoice["buyer"], invoice["buyer_id"]), ("测试购买方", "913101147442153036"))
+
+    def test_original_file_and_filtered_excel_export(self):
+        sales_number = "00000000000000000002"
+        self.add_invoice()
+        self.add_invoice("sales", sales_number)
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.client.post("/import", data={"csrf": csrf})
+        with connect(self.database) as db:
+            db.execute("UPDATE invoices SET seller = '=1+1' WHERE number = ?", (sales_number,))
+        expense_uid, sales_uid = self.uid(), self.uid(sales_number)
+        self.assertNotEqual(expense_uid, sales_uid)
+
+        page = self.client.get("/invoices").get_data(as_text=True)
+        self.assertNotIn("内部编码", page)
+        self.assertIn(f'href="/invoices/{sales_uid}/file"', page)
+        self.assertIn("<th scope=\"col\">发票种类</th>", page)
+        self.assertIn("<td>数电票</td>", page)
+        with self.client.get(f"/invoices/{sales_uid}/file") as original:
+            self.assertEqual(original.status_code, 200)
+            self.assertEqual(original.mimetype, "application/pdf")
+            self.assertEqual(original.data, sales_number.encode())
+            self.assertNotIn("attachment", original.headers["Content-Disposition"])
+        self.assertEqual(self.client.get("/invoices/UNKNOWN/file").status_code, 404)
+
+        with self.client.get("/invoices/export?invoice_type=sales&q=00000") as exported:
+            self.assertEqual(exported.status_code, 200)
+            self.assertRegex(
+                exported.headers["Content-Disposition"],
+                r"attachment; filename=invoice_list-\d{8}-\d{6}\.xlsx",
+            )
+            sheet = load_workbook(BytesIO(exported.data)).active
+        rows = list(sheet.iter_rows(values_only=True))
+        self.assertEqual(rows[0][:4], ("内部编码", "发票号码", "发票类型", "发票种类"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][:4], (sales_uid, sales_number, "销项", "数电票"))
+        self.assertEqual(rows[1][6], "=1+1")
+        self.assertEqual(sheet["G2"].data_type, "s")
+        self.assertEqual(rows[1][12], 20.9)
+        self.assertEqual(rows[0][-2:], ("购买方名称", "购买方纳税人识别号"))
+        self.assertEqual(rows[1][-2:], ("测试购买方", "913101147442153036"))
+
+    def test_list_shows_tax_ids_and_edits_classification_without_changing_original(self):
+        source = self.add_invoice()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+        uid = self.uid()
+        edit_url = f"/invoices/{uid}/edit"
+        filters = "?q=测试销售方&status=booked&invoice_type=all"
+        with connect(self.database) as db:
+            db.execute("INSERT INTO invoices (number, issued, category, seller, seller_id, kind) "
+                       "VALUES ('2', '', '', '', '', '数电票(专用发票)')")
+        self.client.post(f"/invoices/{uid}/status", data={"csrf": csrf, "status": "booked"})
+        page = self.client.get("/invoices" + filters).get_data(as_text=True)
+        self.assertIn('<th scope="col">发票类别</th>', page)
+        self.assertIn('<th scope="col">购买方</th>', page)
+        self.assertRegex(page, r'测试购买方<small [^>]*>913101147442153036</small>')
+        self.assertRegex(page, r'测试销售方<small [^>]*>123</small>')
+        self.assertRegex(page, r'<details>\s*<summary>明细</summary>')
+        self.assertNotIn('form="invoice-edit-form"', page)
+        edit_page = self.client.get(f"/invoices{filters}&edit={uid}").get_data(as_text=True)
+        for field in ("category", "invoice_type", "kind"):
+            self.assertRegex(edit_page, rf'<td>\s*<select name="{field}" [^>]*form="invoice-edit-form"')
+        for selected in ("餐费", "expense", "数电票"):
+            self.assertIn(f'<option value="{selected}" selected>', edit_page)
+        self.assertIn('<option value="数电票(专用发票)">', edit_page)
+
+        fields = {"csrf": csrf, "invoice_type": "sales", "kind": "数电票(专用发票)", "category": "餐费"}
+        added = self.client.post(edit_url + filters, data={
+            **fields, "action": "add_category", "new_category": " 服务费 ",
+        })
+        self.assertEqual(added.status_code, 200)
+        added_page = added.get_data(as_text=True)
+        for selected in ("服务费", "sales", "数电票(专用发票)"):
+            self.assertIn(f'<option value="{selected}" selected>', added_page)
+        self.assertEqual(list_invoices(self.database)[0]["category"], "餐费")
+        response = self.client.post(edit_url + filters, data={
+            **fields, "action": "save", "category": "服务费", "buyer": "不应修改",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(unquote(response.location), f"/invoices{filters}#invoice-{uid}")
+        self.client = create_app(
+            self.database, self.folder, "test-password", selection_cache=self.selection_cache,
+        ).test_client()
+        csrf = self.login()
+        invoice, = list_invoices(self.database)
+        self.assertEqual((invoice["invoice_type"], invoice["kind"], invoice["category"]),
+                         ("sales", "数电票(专用发票)", "服务费"))
+        self.assertEqual((invoice["uid"], invoice["booked"], invoice["buyer"]), (uid, 1, "测试购买方"))
+        with self.client.get(f"/invoices/{uid}/file") as original:
+            self.assertEqual(original.data, source.read_bytes())
+        with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+            parse.assert_not_called()
+        with self.client.get("/invoices/export?invoice_type=sales&q=服务费") as exported:
+            rows = list(load_workbook(BytesIO(exported.data)).active.values)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][:5], (uid, self.number, "销项", "数电票(专用发票)", "服务费"))
+
+    def test_invalid_invoice_edits_keep_the_form_open_and_do_not_save(self):
+        self.add_invoice()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.client.post("/import", data={"csrf": csrf})
+        url = f"/invoices/{self.uid()}/edit"
+        fields = {"invoice_type": "sales", "kind": "数电票", "category": "餐费"}
+        self.assertEqual(self.client.post(url, data=fields).status_code, 400)
+        fields["csrf"] = csrf
+        for invalid in (
+            {"invoice_type": "invalid"}, {"kind": "未提供的种类"}, {"category": "未添加的类别"},
+            {"action": "add_category", "new_category": "错误/类别"},
+        ):
+            with self.subTest(invalid=invalid):
+                response = self.client.post(url, data={**fields, **invalid})
+                self.assertEqual(response.status_code, 422)
+                page = response.get_data(as_text=True)
+                self.assertIn('id="invoice-edit-form"', page)
+                self.assertIn('role="alert"', page)
+        self.assertEqual(self.client.post("/invoices/UNKNOWN/edit", data=fields).status_code, 404)
+        invoice, = list_invoices(self.database)
+        self.assertEqual((invoice["invoice_type"], invoice["kind"], invoice["category"]),
+                         ("expense", "数电票", "餐费"))
+
+    def upload(self, csrf, files):
+        return self.client.post("/invoices/upload", data={
+            "csrf": csrf,
+            "files": [(BytesIO(content), name) for name, content in files],
+        })
+
+    def confirm(self, csrf, url, *choices):
+        fields = {"csrf": csrf, "action": "confirm"}
+        for index, kind, category in choices:
+            fields.update({f"type_{index}": kind, f"category_{index}": category})
+        return self.client.post(url, data=fields)
+
+    def test_review_seeds_category_cache_once_and_persists_new_options_without_importing(self):
+        with connect(self.database) as db:
+            db.executemany(
+                "INSERT INTO invoices (number, issued, category, seller, seller_id, kind) VALUES (?, '', ?, '', '', '')",
+                [("1", "餐费"), ("2", "餐费"), ("3", "办公用品"), ("4", " ")],
+            )
+        csrf = self.login()
+        second_number = "00000000000000000002"
+        with patch(
+            "src.sr_invoice.upload.parse_invoice",
+            side_effect=lambda pdf, _, category: self.parsed_rows(pdf, pdf.decode(), category),
+        ):
+            uploaded = self.upload(csrf, [("first.pdf", self.number.encode()), ("second.pdf", second_number.encode())])
+        self.assertEqual(uploaded.status_code, 303)
+        url = uploaded.location
+        self.selection_cache.parent.mkdir()
+        legacy_cache = self.selection_cache.with_name("invoice_type.json")
+        legacy_cache.write_text(json.dumps(["旧自定义", "餐费", "餐费"], ensure_ascii=False), encoding="utf-8")
+        self.assertFalse(self.selection_cache.exists())
+        page = self.client.get(url)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('<select name="category_0" required>', page.get_data(as_text=True))
+        self.assertEqual(json.loads(self.selection_cache.read_text(encoding="utf-8")), {
+            "invoice_type": ["expense", "sales"], "kind": [], "category": ["办公用品", "旧自定义", "餐费"],
+        })
+
+        with connect(self.database) as db:
+            db.execute("UPDATE invoices SET category = '后来入库' WHERE number = '3'")
+        fields = {
+            "csrf": csrf, "action": "add_category_1", "new_category_1": "  差旅费  ",
+            "type_0": "expense", "category_0": "餐费", "type_1": "sales",
+        }
+        added = self.client.post(url, data=fields)
+        self.assertEqual(added.status_code, 200)
+        self.assertIn('<option value="差旅费" selected>差旅费</option>', added.get_data(as_text=True))
+        self.assertIn('<option value="餐费" selected>餐费</option>', added.get_data(as_text=True))
+        self.assertEqual(self.client.post(url, data=fields).status_code, 200)
+        reloaded = self.client.get(url).get_data(as_text=True)
+        self.assertIn('<option value="差旅费">差旅费</option>', reloaded)
+        self.assertNotIn("后来入库", reloaded)
+        self.assertEqual(json.loads(self.selection_cache.read_text(encoding="utf-8"))["category"],
+                         ["办公用品", "差旅费", "旧自定义", "餐费"])
+        with connect(self.database) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM invoices WHERE category = '差旅费'").fetchone())
+
+        rejected = self.client.post(url, data={**fields, "new_category_1": "不/合法"})
+        self.assertEqual(rejected.status_code, 422)
+        self.assertNotIn("不/合法", self.selection_cache.read_text(encoding="utf-8"))
+        confirmed = self.confirm(csrf, url, (0, "expense", "餐费"), (1, "sales", "差旅费"))
+        self.assertEqual(confirmed.status_code, 303)
+        self.assertTrue((self.archive / "sales" / f"差旅费_{second_number}.pdf").is_file())
+
+    def test_review_preselects_recommended_categories_for_manual_review(self):
+        with connect(self.database) as db:
+            db.execute("INSERT INTO invoices (number, issued, category, seller, seller_id, kind) "
+                       "VALUES ('9', '', '餐费', '其他销售方', '', '')")
+            db.execute("INSERT INTO invoice_details (number, rate, amount, tax, gross, projects) "
+                       "VALUES ('9', '6', '1', '0', '1', '测试项目')")
+        csrf = self.login()
+        numbers = [self.number, "00000000000000000002", "00000000000000000003"]
+        with patch(
+            "src.sr_invoice.upload.parse_invoice",
+            side_effect=lambda pdf, _, category: self.parsed_rows(pdf, pdf.decode(), category),
+        ):
+            uploaded = self.upload(csrf, [
+                (f"办公用品_{numbers[0]}.pdf", numbers[0].encode()),
+                ("scan.pdf", numbers[1].encode()),
+                (f"办公用品_{numbers[0]}.pdf", numbers[2].encode()),
+            ])
+        page = self.client.get(uploaded.location).get_data(as_text=True)
+        self.assertIn("推荐类别：办公用品（依据：已标准化文件名）", page)
+        self.assertEqual(page.count("推荐类别：餐费（依据：历史相同发票科目）"), 2)
+        self.assertEqual(page.count('<option value="餐费" selected>餐费</option>'), 2)
+        self.assertEqual(list_invoices(self.database)[0]["number"], "9")
+        confirmed = self.confirm(csrf, uploaded.location, (0, "expense", "办公用品"),
+                                 (1, "expense", "差旅费"), (2, "expense", "餐费"))
+        self.assertEqual(confirmed.status_code, 303)
+        self.assertTrue((self.archive / "expense" / f"差旅费_{numbers[1]}.pdf").is_file())
+
+    def test_category_recommendation_uses_subject_classification_and_category_names(self):
+        history = {"subject": {}, "classification": {"餐饮服务": Counter({"餐费": 2, "招待费": 1})},
+                   "seller": {"甲公司": Counter({"餐费": 1, "办公用品": 1})}}
+
+        def rows(projects, seller="甲公司"):
+            return [["", "false", self.number, "", "", "", "", "", "", projects, seller]]
+
+        self.assertEqual(recommend_category("a.pdf", rows("*餐饮服务*外卖"), history, [])["reason"], "历史相同税收分类")
+        self.assertIsNone(recommend_category("a.pdf", rows("*其他*服务"), history, []))
+        self.assertEqual(recommend_category("a.pdf", rows("*生产生活服务*停车费"), history, ["车费", "停车费"]),
+                         {"category": "停车费", "reason": "发票科目包含类别名称"})
+        self.assertIsNone(recommend_category(f"餐费_{'1' * 20}.pdf", rows("*其他*服务"), history, []))
+
+    def test_cli_import_requires_review_and_archives_using_each_confirmed_classification(self):
+        inbox = self.folder / "inbox"
+        inbox.mkdir()
+        sources = [inbox / "a-original.pdf", inbox / "b-original.PDF"]
+        numbers = [self.number, "00000000000000000002"]
+        for source, number in zip(sources, numbers):
+            source.write_bytes(number.encode())
+        (inbox / "ignore.txt").write_text("not an invoice")
+
+        def recognize(pdf, expected_number, category):
+            self.assertIsNone(expected_number)
+            return self.parsed_rows(pdf, pdf.decode(), category)
+
+        stdout = StringIO()
+        with (
+            chdir(self.folder),
+            patch.object(importer, "ARCHIVE_ROOT", self.archive),
+            patch("sys.argv", ["import_invoices.py", "--path", "inbox", "--type", "sales"]),
+            patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(importer.main(), 0)
+        self.assertEqual(list_invoices(self.database), [])
+        self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
+
+        self.assertEqual(self.client.get("/invoices").location, "/login")
+        csrf = self.login()
+        dashboard = self.client.get("/invoices").get_data(as_text=True)
+        self.assertIn("待确认导入", dashboard)
+        url = re.search(r'href="(/invoices/upload/([0-9a-f-]+))"', dashboard)
+        assert url is not None
+        self.assertIn(url[2], stdout.getvalue())
+        self.assertEqual(self.app.test_client().get(url[1]).location, "/login")
+        review = self.client.get(url[1]).get_data(as_text=True)
+        self.assertEqual(review.count('value="sales" selected'), 2)
+        self.assertIn("a-original.pdf", review)
+        self.assertIn("发票类别_发票号码.pdf", review)
+        self.assertEqual(self.confirm(csrf, url[1], (0, "expense", "办公用品")).status_code, 422)
+        self.assertEqual(list_invoices(self.database), [])
+        self.assertEqual(
+            self.confirm(csrf, url[1], (0, "expense", "办公用品"), (1, "sales", "服务费")).status_code,
+            303,
+        )
+        self.assertNotIn(url[1], self.client.get("/invoices").get_data(as_text=True))
+        self.assertEqual(
+            {invoice["number"]: (invoice["invoice_type"], invoice["category"]) for invoice in list_invoices(self.database)},
+            {numbers[0]: ("expense", "办公用品"), numbers[1]: ("sales", "服务费")},
+        )
+        for source, kind, category, number in zip(sources, ("expense", "sales"), ("办公用品", "服务费"), numbers):
+            self.assertEqual(source.read_bytes(), number.encode())
+            self.assertEqual((self.archive / kind / f"{category}_{number}.pdf").read_bytes(), number.encode())
+
+    def test_cli_import_rejects_missing_flag_and_paths_outside_working_directory(self):
+        outside = self.folder.parent / "outside.pdf"
+        outside.write_bytes(b"invoice")
+        (self.folder / "linked.pdf").symlink_to(outside)
+        with chdir(self.folder), patch.object(importer, "ARCHIVE_ROOT", self.archive):
+            for path in (outside, "../outside.pdf", "linked.pdf"):
+                with self.subTest(path=path), redirect_stderr(StringIO()) as stderr, patch(
+                    "sys.argv", ["import_invoices.py", "--path", str(path), "--type", "expense"],
+                ):
+                    self.assertEqual(importer.main(), 1)
+                    self.assertIn("运行目录内的相对路径", stderr.getvalue())
+            with redirect_stderr(StringIO()), patch("sys.argv", ["import_invoices.py", "--path", "."]):
+                with self.assertRaises(SystemExit) as error:
+                    importer.main()
+                self.assertEqual(error.exception.code, 2)
+        self.assertFalse((self.archive / ".pending").exists())
+
+    def test_cli_single_file_batch_can_be_cancelled_without_archiving(self):
+        source = self.folder / "original.pdf"
+        source.write_bytes(self.number.encode())
+        with (
+            chdir(self.folder),
+            patch.object(importer, "ARCHIVE_ROOT", self.archive),
+            patch("sys.argv", ["import_invoices.py", "--path", source.name, "--type", "expense"]),
+            patch("src.sr_invoice.upload.parse_invoice", return_value=self.parsed_rows(b"", self.number, "")),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(importer.main(), 0)
+
+        csrf = self.login()
+        dashboard = self.client.get("/invoices").get_data(as_text=True)
+        url = re.search(r'href="(/invoices/upload/[0-9a-f-]+)"', dashboard)
+        assert url is not None
+        self.assertEqual(self.client.post(url[1], data={"csrf": csrf, "action": "discard"}).status_code, 303)
+        self.assertNotIn(url[1], self.client.get("/invoices").get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database), [])
+        self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
+        self.assertEqual(source.read_bytes(), self.number.encode())
+
+    def test_upload_converts_image_and_skips_duplicate_number_across_formats(self):
+        csrf = self.login()
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 4, 4), False)
+        pixmap.clear_with(255)
+        png = pixmap.tobytes("png")
+
+        def recognize(pdf, expected_number, category):
+            self.assertIsNone(expected_number)
+            with pymupdf.open(stream=pdf, filetype="pdf") as document:
+                self.assertEqual(len(document), 1)
+            return self.parsed_rows(pdf, self.number, category)
+
+        with patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize):
+            response = self.upload(csrf, [
+                ("本地目录/子目录/任意文件名.PNG", png),
+                ("本地目录/复制件.png", png),
+                ("本地目录/.DS_Store", b"ignored"),
+            ])
+            self.assertEqual(response.status_code, 303)
+            page = self.client.get(response.location).get_data(as_text=True)
+            self.assertIn("与本批另一文件重复", page)
+            self.assertIn("不支持的文件类型", page)
+            self.assertIn(self.number, page)
+            self.assertIn("购买方名称：测试购买方", page)
+            self.assertEqual(list_invoices(self.database), [])
+            self.assertEqual(list((self.archive / "sales").iterdir()), [])
+            self.assertEqual(self.confirm(csrf, response.location, (0, "sales", "办公用品")).status_code, 303)
+            archive, = (self.archive / "sales").glob("*.pdf")
+            original = archive.read_bytes()
+            self.assertEqual(archive.name, f"办公用品_{self.number}.pdf")
+            with pymupdf.open(stream=original, filetype="pdf") as document:
+                document[0].insert_text((10, 10), "copy")
+                different_pdf = document.tobytes()
+            review = self.upload(csrf, [("改名.pdf", different_pdf)]).location
+            duplicate = self.confirm(csrf, review, (0, "sales", "办公用品"))
+            self.assertEqual(duplicate.status_code, 303)
+            self.assertIn("跳过 1 张已入库发票", self.client.get(duplicate.location).get_data(as_text=True))
+            review = self.upload(csrf, [("改名.pdf", different_pdf)]).location
+            with self.assertLogs("app", level="WARNING"):
+                cross_type = self.confirm(csrf, review, (0, "expense", "办公用品"))
+            self.assertEqual(cross_type.status_code, 422)
+            self.assertIn("不能重复归类", cross_type.get_data(as_text=True))
+
+        record, = list_invoices(self.database)
+        self.assertEqual((record["number"], record["invoice_type"]), (self.number, "sales"))
+        self.assertEqual(list((self.archive / "sales").glob("*.pdf")), [archive])
+        self.assertEqual(list((self.archive / "expense").glob("*.pdf")), [])
+        self.assertEqual(list((self.folder / "sales").glob("*.pdf")), [])
+        self.assertEqual(archive.read_bytes(), original)
+        with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+            parse.assert_not_called()
+
+    def test_upload_does_not_overwrite_existing_archive_or_partially_import_batch(self):
+        csrf = self.login()
+        existing = self.add_invoice("expense")
+        other_number = "00000000000000000002"
+
+        def recognize(pdf, expected_number, category):
+            return self.parsed_rows(pdf, pdf.decode(), category)
+
+        with patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize), self.assertLogs("app"):
+            response = self.upload(csrf, [
+                ("新发票.pdf", other_number.encode()), ("已归档.pdf", self.number.encode()),
+            ])
+            response = self.confirm(csrf, response.location, (0, "sales", "办公用品"), (1, "sales", "办公用品"))
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("已有归档但尚未入库", response.get_data(as_text=True))
+        self.assertEqual(existing.read_bytes(), self.number.encode())
+        self.assertEqual(list((self.archive / "sales").iterdir()), [])
+        self.assertEqual(list_invoices(self.database), [])
+
+    def test_review_requires_per_invoice_classification_and_allows_other_valid_files(self):
+        csrf = self.login()
+        other = "00000000000000000002"
+
+        def recognize(pdf, expected_number, category):
+            if pdf == b"bad":
+                raise ValueError("不能识别票面")
+            return self.parsed_rows(pdf, pdf.decode(), category)
+
+        with patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize):
+            preview = self.upload(csrf, [
+                ("a.pdf", self.number.encode()), ("bad.pdf", b"bad"), ("b.pdf", other.encode()),
+            ]).location
+        page = self.client.get(preview).get_data(as_text=True)
+        self.assertIn("不能识别票面", page)
+        self.assertNotIn('name="type_1"', page)
+        with self.assertLogs("app", level="WARNING"):
+            invalid = self.confirm(csrf, preview, (0, "expense", "餐费"), (2, "sales", "../无效"))
+        self.assertEqual(invalid.status_code, 422)
+        self.assertIn('value="餐费"', invalid.get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database), [])
+        saved = self.confirm(csrf, preview, (0, "expense", "餐费"), (2, "sales", "服务费"))
+        self.assertEqual(saved.location, "/invoices")
+        self.assertEqual({(row["invoice_type"], row["category"]) for row in list_invoices(self.database)},
+                         {("expense", "餐费"), ("sales", "服务费")})
+        self.assertTrue((self.archive / "expense" / f"餐费_{self.number}.pdf").is_file())
+        self.assertTrue((self.archive / "sales" / f"服务费_{other}.pdf").is_file())
+        self.assertEqual(list((self.archive / ".pending").iterdir()), [])
+
+    def test_draft_is_bound_to_creating_session_and_can_be_cancelled(self):
+        csrf = self.login()
+        rows = self.parsed_rows(None, self.number, "")
+        with patch("src.sr_invoice.upload.parse_invoice", return_value=rows):
+            preview = self.upload(csrf, [("single.pdf", b"data")]).location
+        original_client = self.client
+        self.client = self.app.test_client()
+        self.login()
+        with self.assertLogs("app", level="WARNING"):
+            self.assertEqual(self.client.get(preview).status_code, 404)
+        cancelled = original_client.post(preview, data={"csrf": csrf, "action": "discard"})
+        self.assertEqual(cancelled.location, "/invoices")
+        self.assertEqual(list((self.archive / ".pending").iterdir()), [])
+        self.assertEqual(list_invoices(self.database), [])
+
+    def test_upload_requires_login_and_csrf_and_rejects_oversized_requests(self):
+        files = [("invoice.pdf", b"data")]
+        self.assertEqual(self.upload("", files).location, "/login")
+        csrf = self.login()
+        self.assertEqual(self.upload("", files).status_code, 400)
+        with patch("app.MAX_UPLOAD_SIZE", 512), self.assertLogs("app", level="WARNING"):
+            response = self.upload(csrf, [("invoice.pdf", b"x" * 1024)])
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("上传超出限制", response.get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database), [])
+
+    def test_upload_rolls_back_database_and_archive_on_write_failure(self):
+        csrf = self.login()
+        other_number = "00000000000000000002"
+
+        def recognize(pdf, expected_number, category):
+            return self.parsed_rows(pdf, pdf.decode(), category)
+
+        def publish(source, destination):
+            if other_number in destination.name:
+                raise OSError("simulated archive failure")
+            link(source, destination)
+
+        with (
+            patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize),
+            patch("src.sr_invoice.upload.link", side_effect=publish),
+            self.assertLogs("app", level="ERROR"),
+        ):
+            response = self.upload(csrf, [("a.pdf", self.number.encode()), ("b.pdf", other_number.encode())])
+            response = self.confirm(csrf, response.location, (0, "sales", "办公用品"), (1, "sales", "办公用品"))
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(list((self.archive / "sales").iterdir()), [])
+        self.assertEqual(list_invoices(self.database), [])

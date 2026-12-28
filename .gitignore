@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+.vscode/
+
+# Local credentials (keep the checked-in example safe to share).
+.env
+.env.*
+!/.env.example
+
+# Local invoices, reports, and runtime data.
+/raw/
+/invoice/
+/data/
+/cache/
+/logs/
+/output/
+/template/
+/resource/
+
+# Databases and Excel exports saved outside the default directories.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+invoice_list-*.xlsx

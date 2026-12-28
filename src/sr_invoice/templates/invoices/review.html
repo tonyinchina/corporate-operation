@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}确认发票 · 公司运营管理系统{% endblock %}
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('invoices.static', filename='invoice.css') }}">
+{% endblock %}
+{% block content %}
+<main class="shell workspace">
+  <a href="{{ url_for('.dashboard') }}">返回发票台账</a>
+  <h1>确认发票</h1>
+  <p class="muted">请逐张核对并选择进项或销项及发票类别。系统会依据已标准化的文件名、发票科目和历史记录预选推荐类别，请人工审核后再确认。仅识别成功的发票可归档；确认前不入库。</p>
+  {% if suggested_type %}
+  <p class="muted">确认后，归档副本将命名为「发票类别_发票号码.pdf」，原文件名及内容不变。</p>
+  {% endif %}
+  {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    {% for item in entries %}
+    <section class="card review-card">
+      <h2>{{ item.name }}</h2>
+      {% if item.rows %}
+      {% set row = item.rows[0] %}
+      <p>{{ row[2] }} · {{ row[3] }} · {{ row[12] }}</p>
+      <p>销售方：{{ row[10] }}</p>
+      <p>购买方名称：{{ row[13] }} · 购买方纳税人识别号：{{ row[14] or '未填写' }}</p>
+      <ul>
+        {% for detail in item.rows %}
+        <li>{{ detail[9] }} · 税率 {{ detail[5] }}% · 价税合计 ¥{{ detail[7] }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if item.error %}
+      <p class="notice" role="status">{{ item.error }}</p>
+      {% else %}
+      {% set recommendation = recommendations.get(item.index) %}
+      {% set choice = choices.get(item.index, (suggested_type or '', recommendation.category if recommendation else '')) %}
+      <div class="upload-form">
+        <label>发票类型
+          <select name="type_{{ item.index }}" required>
+            <option value="" disabled{% if not choice[0] %} selected{% endif %}>请选择</option>
+            {% for key, label in invoice_types.items() %}
+            <option value="{{ key }}"{% if choice[0] == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <div>
+          <label>发票类别
+            <select name="category_{{ item.index }}" required>
+              <option value="" disabled{% if not choice[1] %} selected{% endif %}>请选择</option>
+              {% for category in categories %}
+              <option value="{{ category }}"{% if choice[1] == category %} selected{% endif %}>{{ category }}</option>
+              {% endfor %}
+              {% if choice[1] and choice[1] not in categories %}
+              <option value="{{ choice[1] }}" selected>{{ choice[1] }}</option>
+              {% endif %}
+            </select>
+          </label>
+          {% if recommendation %}
+          <p class="muted recommendation">推荐类别：{{ recommendation.category }}（依据：{{ recommendation.reason }}），请人工审核</p>
+          {% endif %}
+          <details class="category-add"{% if add_index == item.index %} open{% endif %}>
+            <summary>新建类别</summary>
+            <label>新类别名称
+              <input name="new_category_{{ item.index }}" maxlength="40" placeholder="如餐费、办公用品"{% if add_index == item.index %} value="{{ proposed_category }}"{% endif %}>
+            </label>
+            <button class="secondary" type="submit" name="action" value="add_category_{{ item.index }}" formnovalidate>添加到选项</button>
+          </details>
+        </div>
+      </div>
+      {% endif %}
+    </section>
+    {% endfor %}
+    {% if entries | rejectattr('error', 'defined') | list %}
+    <button class="primary" type="submit" name="action" value="confirm">确认归档并入库</button>
+    {% endif %}
+    <button class="secondary" type="submit" name="action" value="discard" formnovalidate>{{ '取消本批导入' if suggested_type else '取消本批上传' }}</button>
+  </form>
+</main>
+{% endblock %}

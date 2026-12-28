@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<main class="shell workspace">
+  <p class="notice" role="alert">{{ error }}</p>
+  <a href="{{ url_for('invoices.dashboard') }}">返回发票台账</a>
+</main>
+{% endblock %}

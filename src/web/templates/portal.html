@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}管理中台 · 公司运营管理系统{% endblock %}
+{% block content %}
+<main class="shell workspace">
+  <header class="portal-header">
+    <p class="eyebrow" lang="en">CORPORATE OPERATION MANAGEMENT SYSTEM</p>
+    <h1>管理中台</h1>
+  </header>
+  <nav aria-label="运营管理模块">
+    <ul class="module-grid">
+      <li>
+        <a class="module-link" href="{{ url_for('invoices.dashboard') }}">
+          <h2>发票管理</h2>
+          <p class="muted">导入进项和销项发票，查看明细及管理入账状态。</p>
+        </a>
+      </li>
+    </ul>
+  </nav>
+</main>
+{% endblock %}

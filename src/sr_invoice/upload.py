@@ -1,0 +1,277 @@
+from contextlib import ExitStack
+from hashlib import sha256
+from hmac import compare_digest
+import json
+from os import fstat, link
+from pathlib import Path
+from shutil import rmtree
+from stat import S_ISDIR, S_ISREG
+from time import time
+from unicodedata import category as unicode_category, normalize
+from uuid import UUID, uuid4
+
+import pymupdf
+from werkzeug.datastructures import FileStorage
+
+from .import_invoices import BUYER_COLUMNS, FILENAME, HEADERS, InvoiceError, atomic_text_writer, fingerprint, parse_invoice
+from .invoice_db import INVOICE_TYPES, connect, insert_invoice, load_history
+
+
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024
+MAX_FILE_SIZE = 20 * 1024 * 1024
+MAX_FILES = 200
+DRAFT_TTL = 24 * 60 * 60
+IMAGE_HEADERS = {
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+    ".png": b"\x89PNG\r\n\x1a\n",
+}
+FILE_EXTENSIONS = {".pdf", *IMAGE_HEADERS}
+
+
+def pdf_bytes(data, extension):
+    if extension == ".pdf":
+        return data
+    if not data.startswith(IMAGE_HEADERS[extension]):
+        raise InvoiceError("图片内容与扩展名不符")
+    try:
+        with pymupdf.open(stream=data, filetype=extension[1:]) as image:
+            if image.page_count != 1:
+                raise InvoiceError("仅支持单页图片")
+            return image.convert_to_pdf()
+    except (pymupdf.FileDataError, RuntimeError) as error:
+        raise InvoiceError("无法读取或转换图片") from error
+
+
+def archive_numbers(root):
+    for invoice_type in INVOICE_TYPES:
+        folder = root / invoice_type
+        try:
+            paths = list(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        for path in paths:
+            match = FILENAME.fullmatch(normalize("NFC", path.name))
+            if match:
+                yield match["number"]
+
+
+def validate_classification(invoice_type, category):
+    if invoice_type not in INVOICE_TYPES:
+        raise InvoiceError("请选择有效的发票类型")
+    return validate_category(category)
+
+
+def validate_category(category: str) -> str:
+    category = normalize("NFC", category.strip())
+    if (not category or len(category) > 40 or category.startswith(".")
+            or any(c in '_/\\:*?"<>|' or unicode_category(c).startswith("C") for c in category)):
+        raise InvoiceError("发票类别须为 1–40 个字符，不能以点开头或包含下划线、路径符号及控制字符")
+    return category
+
+
+def discard_draft(draft):
+    try:
+        rmtree(draft)
+    except FileNotFoundError:
+        if draft.exists():
+            raise
+
+
+def prepare_local_import(root: Path, path: Path, invoice_type: str):
+    cwd = Path.cwd()
+    if path.is_absolute():
+        raise InvoiceError("--path 必须是运行目录内的相对路径")
+    source = path.resolve()
+    if not source.is_relative_to(cwd):
+        raise InvoiceError("--path 必须是运行目录内的相对路径")
+    mode = source.stat().st_mode
+    if S_ISDIR(mode):
+        paths = sorted(
+            item for item in source.iterdir()
+            if item.suffix.lower() in FILE_EXTENSIONS and not item.is_symlink() and item.is_file()
+        )
+    elif S_ISREG(mode) and path.suffix.lower() in FILE_EXTENSIONS:
+        paths = [source]
+    else:
+        raise InvoiceError("--path 必须指向发票目录或 PDF、JPG/JPEG、PNG 文件")
+    if not paths or len(paths) > MAX_FILES:
+        raise InvoiceError(f"请选择包含 1–{MAX_FILES} 个发票文件的路径")
+
+    with ExitStack() as stack:
+        files = []
+        total = 0
+        for item in paths:
+            stream = stack.enter_context(item.open("rb"))
+            total += fstat(stream.fileno()).st_size
+            if total > MAX_UPLOAD_SIZE:
+                raise InvoiceError("每批发票文件合计不能超过 100 MiB")
+            files.append(FileStorage(stream=stream, filename=item.name if source != item else path.name))
+        return prepare_upload(root, None, files, suggested_type=invoice_type)
+
+
+def prepare_upload(root, owner, files, *, suggested_type=None):
+    if not files or len(files) > MAX_FILES:
+        raise InvoiceError(f"请选择发票文件，每批最多 {MAX_FILES} 个文件")
+    drafts = root / ".pending"
+    drafts.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cutoff = time() - DRAFT_TTL
+    for path in drafts.iterdir():
+        try:
+            batch = UUID(path.name)
+            modified = path.stat().st_mtime
+        except (ValueError, FileNotFoundError):
+            continue
+        if str(batch) == path.name and modified < cutoff:
+            discard_draft(path)
+
+    batch = uuid4()
+    draft = drafts / str(batch)
+    draft.mkdir(mode=0o700)
+    prepared = False
+    try:
+        entries = []
+        by_number = {}
+        for index, file in enumerate(files):
+            name = file.filename or ""
+            extension = Path(name).suffix.lower()
+            entry = {"index": index, "name": name}
+            entries.append(entry)
+            try:
+                if extension not in FILE_EXTENSIONS:
+                    raise InvoiceError("不支持的文件类型")
+                data = file.stream.read(MAX_FILE_SIZE + 1)
+                if len(data) > MAX_FILE_SIZE:
+                    raise InvoiceError("单个文件不能超过 20 MiB")
+                pdf = pdf_bytes(data, extension)
+                rows = parse_invoice(pdf, None, "")
+                number = rows[0][2]
+                entry.update(rows=rows, digest=sha256(pdf).hexdigest())
+                copies = by_number.setdefault(number, [])
+                copies.append(entry)
+                if len(copies) == 1:
+                    (draft / f"{index}.pdf").write_bytes(pdf)
+                elif any(fingerprint(rows) != fingerprint(copy["rows"]) for copy in copies[:-1]):
+                    for copy in copies:
+                        copy["error"] = f"批内发票 {number} 的票面信息冲突"
+                else:
+                    entry["error"] = "与本批另一文件重复，不会重复入库"
+            except ValueError as error:
+                entry["error"] = str(error)
+        with atomic_text_writer(draft / "review.json") as stream:
+            json.dump({
+                "owner": sha256(owner.encode()).hexdigest() if owner is not None else None,
+                "suggested_type": suggested_type,
+                "entries": entries,
+            }, stream, ensure_ascii=False)
+        prepared = True
+    finally:
+        if not prepared:
+            discard_draft(draft)
+    return batch
+
+
+def read_draft(draft):
+    manifest = draft / "review.json"
+    try:
+        if time() - manifest.stat().st_mtime < DRAFT_TTL:
+            return json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def local_draft_type(review):
+    if review["owner"] is None and review.get("suggested_type") in INVOICE_TYPES:
+        return review["suggested_type"]
+    return None
+
+
+def list_local_drafts(root):
+    drafts = root / ".pending"
+    if not drafts.is_dir():
+        return []
+    batches = []
+    for draft in sorted(drafts.iterdir()):
+        try:
+            batch = UUID(draft.name)
+        except ValueError:
+            continue
+        if str(batch) != draft.name or draft.is_symlink() or not draft.is_dir():
+            continue
+        review = read_draft(draft)
+        if review and (kind := local_draft_type(review)):
+            batches.append((batch, kind, len(review["entries"])))
+    return batches
+
+
+def load_draft(root, batch: UUID, owner):
+    draft = root / ".pending" / str(batch)
+    review = read_draft(draft)
+    if review:
+        kind = local_draft_type(review)
+        digest = review["owner"]
+        if kind or (isinstance(digest, str) and compare_digest(digest, sha256(owner.encode()).hexdigest())):
+            entries = review["entries"]
+            if all(len(row) == len(HEADERS) for entry in entries for row in entry.get("rows", ())):
+                return draft, entries, kind
+    raise InvoiceError("待确认批次不存在或已失效，请重新选择文件")
+
+
+def confirm_upload(database, root, scan_root, draft, entries, choices):
+    pending = {}
+    for entry in entries:
+        if "error" in entry:
+            continue
+        index = entry["index"]
+        source_rows = entry["rows"]
+        number = source_rows[0][2]
+        kind, category = choices[index]
+        try:
+            category = validate_classification(kind, category)
+        except InvoiceError as error:
+            raise InvoiceError(f"发票 {number}：{error}") from error
+        rows = [row[:8] + [category] + row[9:] for row in source_rows]
+        pending[number] = kind, rows, draft / f"{index}.pdf", entry["digest"]
+    if not pending:
+        raise InvoiceError("本批没有可确认的发票")
+
+    published = []
+    duplicates = 0
+    with connect(database) as db:
+        db.execute("BEGIN IMMEDIATE")
+        committed = False
+        try:
+            history, types = load_history(db)
+            archived = set(archive_numbers(root)) | set(archive_numbers(scan_root))
+            for number, (kind, rows, _, _) in pending.items():
+                if number in types:
+                    if types[number] != kind:
+                        raise InvoiceError(f"发票 {number} 已归类为{INVOICE_TYPES[types[number]]}，不能重复归类")
+                    include_buyer = bool(history[number][0][BUYER_COLUMNS])
+                    if fingerprint(rows, include_buyer=include_buyer) != fingerprint(
+                        history[number], include_buyer=include_buyer,
+                    ):
+                        raise InvoiceError(f"发票 {number} 已存在，但票面信息或发票类别冲突")
+                    duplicates += 1
+                elif number in archived:
+                    raise InvoiceError(f"发票 {number} 已有归档但尚未入库，请先扫描归档目录")
+            for number, (kind, rows, staged, digest) in pending.items():
+                if number in types:
+                    continue
+                destination = root / kind / f"{rows[0][8]}_{number}.pdf"
+                destination.parent.mkdir(exist_ok=True)
+                link(staged, destination)
+                published.append(destination)
+                insert_invoice(db, rows, kind)
+                db.execute("""
+                    INSERT INTO scanned_files (digest, number, category, published, projects)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (digest, number, rows[0][8], fingerprint(rows), fingerprint(rows, include_projects=True)))
+            db.commit()
+            committed = True
+        finally:
+            if not committed:
+                for path in published:
+                    path.unlink(missing_ok=True)
+    return len(published), duplicates

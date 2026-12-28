@@ -1,0 +1,619 @@
+import argparse
+import csv
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from decimal import Decimal
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+from traceback import format_exc
+from unicodedata import normalize
+from uuid import uuid4
+
+import pymupdf
+
+
+ROOT = Path(__file__).resolve().parents[2]
+INVOICE_ROOT = ROOT / "invoice"
+ARCHIVE_ROOT = ROOT / "data/invoices"
+TEMPLATE = ROOT / "template/26-12-27_20-17_翀讯科技未入账进项发票汇总表.csv"
+OUTPUT = ROOT / "output/26-12-27_翀讯科技未入账进项发票汇总表.csv"
+LOG_DIR = ROOT / "logs"
+HEADERS = (
+    "序号", "是否入账", "发票号码", "开票日期", "发票金额", "税率", "税额",
+    "价税合计", "费用类别", "项目名称", "销售方名称", "销售方纳税人识别号", "发票种类",
+    "购买方名称", "购买方纳税人识别号",
+)
+BUYER_COLUMNS = len(HEADERS) - 2
+FILENAME = re.compile(r"(?P<category>[^_]+)_(?P<number>[0-9]{20})(?: ?\([0-9]+\))?\.pdf", re.I)
+NUMBER = re.compile(r"[0-9]{20}")
+SCANNED_TITLE = re.compile(
+    r"电子发(?:[票素慕米瓢]|嘉。|系味)[~:K]?(?:\({1,2}|《)(?:[普晉營焙][通頭頌]|音婚)发票\)"
+)
+MONEY = re.compile(r"-?[0-9]+\.[0-9]{2}")
+RATE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+ZERO_RATE_LABELS = {"免税", "不征税"}
+PROJECT = re.compile(r"\*[^*]+\*.+")
+ZERO = Decimal(0)
+CACHE_VERSION = 2
+CREDIT_ALPHABET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+CREDIT_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
+
+
+class InvoiceError(ValueError):
+    pass
+
+
+@dataclass
+class ImportLog:
+    debug: bool = False
+    counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys((
+        "invoices_added", "rows_added", "invoices_booked", "rows_booked",
+        "files_skipped", "pdfs_parsed", "files_failed",
+    ), 0))
+    csv_written: bool = False
+    cache_written: bool = False
+    events: list[dict[str, object]] = field(default_factory=list)
+
+    def detail(self, event: str, **fields: object) -> None:
+        if self.debug:
+            self.events.append({"timestamp": datetime.now(UTC).isoformat(), "event": event, **fields})
+
+
+@dataclass(frozen=True)
+class Cell:
+    text: str
+    x: float
+    y: float
+    right: float
+
+    @property
+    def compact(self):
+        return re.sub(r"\s+", "", normalize("NFKC", self.text))
+
+
+def exactly_one(values, field):
+    values = list(values)
+    if len(values) != 1:
+        raise InvoiceError(f"{field}应恰好识别到一个值，实际 {len(values)} 个")
+    return values[0]
+
+
+def native_cells(page):
+    width, height = page.rect.width, page.rect.height
+    spans = [
+        (span, "".join(char["c"] for char in span["chars"]).strip())
+        for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
+        for line in block.get("lines", [])
+        for span in line["spans"]
+    ]
+    project_headers = [span for span, text in spans if text == "项目名称"]
+    specification = next((
+        (span["bbox"][0] / width, text.startswith("产权证书"))
+        for span, text in spans if text == "规格型号" or text.startswith("产权证书")
+    ), None)
+    cells = []
+    for span, text in spans:
+        if not text:
+            continue
+        x, y, right, bottom = span["bbox"]
+        if specification and len(project_headers) == 1 and x / width < 0.05 and y > project_headers[0]["bbox"][1]:
+            column, is_property = specification
+            # PDF extraction can merge the leftmost cell with its neighboring specification.
+            cutoff = (column - (0.015 if is_property else 0.003)) * width
+            if right > cutoff:
+                text = "".join(c["c"] for c in span["chars"] if c["bbox"][0] < cutoff).strip()
+                right = cutoff
+        if text:
+            cells.append(Cell(text, x / width, (y + bottom) / (2 * height), right / width))
+    return cells
+
+
+def read_cells(data):
+    if not data.startswith(b"%PDF-"):
+        raise InvoiceError("文件不是有效的 PDF")
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            if document.needs_pass or len(document) != 1:
+                raise InvoiceError("只支持未加密的单页数电发票")
+            page = document[0]
+            cells = native_cells(page)
+            if any(cell.compact == "项目名称" for cell in cells):
+                return cells, False
+            if sys.platform != "darwin":
+                raise InvoiceError("此 PDF 需要扫描件 OCR，当前仅支持 macOS")
+            width, height = page.rect.width, page.rect.height
+            scale = min(3.25, 4500 / max(width, height))
+            png = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("png")
+    except pymupdf.FileDataError as error:
+        raise InvoiceError(f"PDF 损坏：{error}") from error
+    return recognize_text(png), True
+
+
+def recognize_text(png):
+    from Foundation import NSData
+    import Quartz
+    import Vision
+
+    data = NSData.dataWithBytes_length_(png, len(png))
+    source = Quartz.CGImageSourceCreateWithData(data, None)
+    image = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None)
+    if image is None:
+        raise InvoiceError("无法读取 OCR 图像")
+    request = Vision.VNRecognizeTextRequest.alloc().init()
+    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    request.setRecognitionLanguages_(["zh-Hans", "en-US"])
+    request.setUsesLanguageCorrection_(False)
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(image, None)
+    success, error = handler.performRequests_error_([request], None)
+    if not success:
+        raise InvoiceError(f"本地 OCR 失败：{error}")
+    cells = []
+    for observation in request.results():
+        candidates = observation.topCandidates_(1)
+        if candidates:
+            box = observation.boundingBox()
+            cells.append(Cell(candidates[0].string(), box.origin.x,
+                              1 - box.origin.y - box.size.height / 2, box.origin.x + box.size.width))
+    return cells
+
+
+def buyer_fields(header_cells, tolerance):
+    left = [c for c in header_cells if c.x < 0.5 and c.right <= 0.5]
+
+    def value(pattern, field):
+        label = exactly_one((c for c in left if pattern.match(normalize("NFKC", c.text))), f"{field}标签")
+        inline = re.split(r"[:：]", label.text, maxsplit=1)[1].strip()
+        if inline:
+            return inline
+        return " ".join(c.text for c in sorted(left, key=lambda c: c.x)
+                        if c.x > label.x + 0.018
+                        and abs(c.y - label.y) <= tolerance).strip()
+
+    name = value(re.compile(r"名\s*称\s*:"), "购买方名称")
+    if not name:
+        raise InvoiceError("未能识别购买方名称")
+    tax_id = re.sub(r"\s+", "", normalize("NFKC", value(
+        re.compile(r"(?:统一社会信用代码\s*/\s*)?纳税人识别号\s*:"), "购买方纳税人识别号",
+    )))
+    if tax_id and not re.fullmatch(r"[A-Z0-9]{15,20}", tax_id):
+        raise InvoiceError("购买方纳税人识别号格式无效")
+    return name, tax_id
+
+
+def parse_invoice(data, expected_number: str | None, category):
+    cells, scanned = read_cells(data)
+    small = 0.009
+    amount_header = exactly_one((c for c in cells if c.compact == "金额"), "金额表头")
+    rate_header = exactly_one((c for c in cells if c.compact == "税率/征收率"), "税率表头")
+    tax_header = exactly_one((c for c in cells if c.compact == "税额"), "税额表头")
+    project_header = exactly_one((c for c in cells if c.compact == "项目名称"), "项目名称表头")
+    gross_label = exactly_one((c for c in cells if c.compact == "价税合计(大写)"), "价税合计标签")
+    total_label = exactly_one((
+        c for c in cells
+        if c.x < 0.25 and project_header.y < c.y < gross_label.y
+        and c.compact in {"合", "合计"}
+    ), "明细合计标签")
+
+    header_cells = [c for c in cells if c.y < project_header.y - small]
+    invoice_number = exactly_one((
+        match.group() for c in header_cells if c.x > 0.68
+        for match in re.finditer(r"(?<![0-9])[0-9]{20}(?![0-9])", c.compact)
+    ), "票面发票号码")
+    if expected_number is not None and invoice_number != expected_number:
+        raise InvoiceError(f"文件名发票号码 {expected_number} 与票面 {invoice_number} 不一致")
+    issued = exactly_one((
+        date(*(int(value) for value in match.groups())).isoformat()
+        for c in header_cells if c.x > 0.68
+        for match in re.finditer(r"([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日", c.compact)
+    ), "开票日期")
+    titles = [c.compact for c in header_cells if 0.20 < c.x < 0.65]
+    kind = exactly_one((
+        kind for kind in ("普通发票", "增值税专用发票", "专用发票")
+        if any(f"电子发票({kind})" == title for title in titles)
+        or (kind == "普通发票" and scanned and any(SCANNED_TITLE.fullmatch(t) for t in titles))
+    ), "发票种类")
+    if kind == "专用发票":
+        kind = "增值税专用发票"
+    buyer, buyer_id = buyer_fields(header_cells, small)
+    seller_label = exactly_one((
+        c for c in header_cells if 0.5 < c.x < 0.65 and c.compact.startswith("名称:")
+    ), "销售方名称标签")
+    seller = re.sub(r"^名称\s*[:：]\s*", "", seller_label.text)
+    if not seller:
+        seller = " ".join(c.text for c in sorted(header_cells, key=lambda c: c.x)
+                          if seller_label.x + 0.018 < c.x < 0.92
+                          and c is not seller_label and abs(c.y - seller_label.y) <= small)
+    if not seller or not re.search(r"[\u4e00-\u9fff]", seller):
+        raise InvoiceError("未能识别销售方名称")
+    seller_id = exactly_one((
+        match.group() for c in header_cells if c.x > 0.5 and c.y > seller_label.y + small
+        for match in re.finditer(r"(?<![A-Z0-9])[A-Z0-9]{18}(?![A-Z0-9])", c.compact)
+    ), "销售方纳税人识别号")
+    if scanned and seller_id.startswith(("91", "92")):
+        if not all(char in CREDIT_ALPHABET for char in seller_id):
+            raise InvoiceError("扫描件的销售方统一社会信用代码含无效字符")
+        weighted = sum(CREDIT_ALPHABET.index(c) * w for c, w in zip(seller_id[:-1], CREDIT_WEIGHTS, strict=True))
+        if seller_id[-1] != CREDIT_ALPHABET[-weighted % 31]:
+            raise InvoiceError("扫描件的销售方统一社会信用代码校验失败")
+
+    def line(y):
+        return [c for c in cells if abs(c.y - y) <= small]
+
+    def money_cells(row, left, right):
+        for cell in row:
+            if left <= cell.x < right and cell.right <= right + 0.02:
+                text = cell.compact.strip("¥").removeprefix("(小写)").strip("¥")
+                if scanned:
+                    text = text.removesuffix("/")
+                if MONEY.fullmatch(text):
+                    yield Decimal(text)
+
+    def tax_cells(row):
+        return list(money_cells(row, tax_header.x - 0.055, 1.01))
+
+    def amount_cells(row):
+        return list(money_cells(row, amount_header.x - 0.055, rate_header.x))
+
+    detail = [c for c in cells if project_header.y + small < c.y < total_label.y - small]
+    rates = sorted((
+        c for c in detail if rate_header.x - 0.01 <= c.x < tax_header.x - 0.06
+        and (c.compact in ZERO_RATE_LABELS or RATE.fullmatch(c.compact.removesuffix("%"))
+             and c.compact.endswith("%"))
+    ), key=lambda c: c.y)
+    if not rates:
+        raise InvoiceError("未识别到任何明细税率")
+
+    names = sorted((c for c in detail if c.x < 0.05), key=lambda c: (c.y, c.x))
+    name_lines = []
+    for cell in names:
+        project = normalize("NFKC", cell.text).replace("※", "*").replace("饗饮", "餐饮") if scanned else cell.text
+        if PROJECT.fullmatch(project):
+            name_lines.append((cell.y, project))
+        elif name_lines:
+            y, previous = name_lines[-1]
+            name_lines[-1] = y, previous + project
+    if len(name_lines) != len(rates):
+        raise InvoiceError(f"项目名称与明细税率的行数不同：{len(name_lines)} / {len(rates)}")
+
+    groups = defaultdict(lambda: [ZERO, ZERO, []])
+    for (y, project), rate_cell in zip(name_lines, rates, strict=True):
+        if abs(y - rate_cell.y) > small:
+            raise InvoiceError(f"项目名称与税率未对齐：{project}")
+        rate_text = rate_cell.compact
+        rate = ZERO if rate_text in ZERO_RATE_LABELS else Decimal(rate_text.removesuffix("%"))
+        row = line(rate_cell.y)
+        amount = exactly_one(amount_cells(row), f"{project} 金额")
+        taxes = tax_cells(row)
+        tax = ZERO if not taxes and rate_text in ZERO_RATE_LABELS else exactly_one(taxes, f"{project} 税额")
+        if abs(amount * rate / 100 - tax) > Decimal("0.05"):
+            raise InvoiceError(f"{project} 的金额、税率与税额不符")
+        if rate_text == "不征税" or (rate_text == "免税" and not project.endswith("-0%")):
+            project += f"({rate_text})"
+        group = groups[rate]
+        group[0] += amount
+        group[1] += tax
+        if project not in group[2]:
+            group[2].append(project)
+
+    total_line = line(total_label.y)
+    net = exactly_one(amount_cells(total_line), "合计金额")
+    total_taxes = tax_cells(total_line)
+    tax = ZERO if not total_taxes and all(c.compact in ZERO_RATE_LABELS for c in rates) else exactly_one(total_taxes, "合计税额")
+    gross = exactly_one(money_cells(line(gross_label.y), 0.6, 1.01), "价税合计")
+    if (sum(g[0] for g in groups.values()), sum(g[1] for g in groups.values()), net + tax) != (net, tax, gross):
+        raise InvoiceError("明细金额或税额与票面合计不符")
+
+    return [
+        ["", "false", invoice_number, issued, decimal_text(amount), decimal_text(rate),
+         decimal_text(tax_amount), decimal_text(amount + tax_amount), category, ";".join(projects),
+         seller, seller_id, f"数电票({kind})", buyer, buyer_id]
+        for rate, (amount, tax_amount, projects) in sorted(groups.items())
+    ]
+
+
+def decimal_text(value):
+    if not value:
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def signature(rows, *, include_projects):
+    return sorted(
+        tuple(decimal_text(Decimal(field)) if 4 <= index <= 7 else field
+              for index, field in enumerate(row) if index >= 2 and (include_projects or index != 9))
+        for row in rows
+    )
+
+
+def fingerprint(rows, *, include_projects=False, include_buyer=True):
+    if not include_buyer:
+        rows = [row[:BUYER_COLUMNS] for row in rows]
+    fields = signature(rows, include_projects=include_projects)
+    return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def read_csv(path, *, template=False):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        headers = tuple(next(reader, []))
+        if headers not in (HEADERS, HEADERS[:BUYER_COLUMNS]):
+            raise InvoiceError(f"{path} 的表头与模板格式不符")
+        rows = list(reader)
+    sequences = set()
+    keys = set()
+    for row in rows:
+        if len(row) != len(headers) or not all(row[:BUYER_COLUMNS]):
+            raise InvoiceError(f"{path} 有空字段或列数错误")
+        if len(headers) == BUYER_COLUMNS:
+            row.extend(("", ""))
+        sequence, booked, number, issued, amount, rate, tax, gross, *_ = row
+        if (not re.fullmatch(r"[0-9]+", sequence) or int(sequence) in sequences
+                or booked not in {"true", "false"} or not NUMBER.fullmatch(number)
+                or date.fromisoformat(issued).isoformat() != issued
+                or not RATE.fullmatch(rate)
+                or not all(re.fullmatch(r"-?[0-9]+(?:\.[0-9]{1,2})?", v) for v in (amount, tax, gross))
+                or Decimal(amount) + Decimal(tax) != Decimal(gross)
+                or (number, Decimal(rate)) in keys):
+            raise InvoiceError(f"{path} 序号 {sequence} 存在无效字段、重复记录或金额错误")
+        sequences.add(int(sequence))
+        keys.add((number, Decimal(rate)))
+    if template and not rows:
+        raise InvoiceError("模板没有示例序号，无法确定起始序号")
+    return rows
+
+
+def load_cache(path):
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION or not isinstance(data.get("files"), dict):
+        raise InvoiceError(f"{path} 缓存格式不符；可删除缓存后重试，历史 CSV 不受影响")
+    for digest, entry in data["files"].items():
+        if (not isinstance(entry, list) or len(entry) != 4
+                or not all(isinstance(value, str) and value for value in entry)
+                or not NUMBER.fullmatch(entry[0])
+                or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (digest, *entry[2:]))):
+            raise InvoiceError(f"{path} 缓存记录无效；可删除缓存后重试")
+    return data["files"]
+
+
+@contextmanager
+def atomic_text_writer(path):
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog | None = None):
+    if run_log is None:
+        run_log = ImportLog()
+    lock_path = output.with_name(f".{output.name}.lock")
+    if len({p.resolve() for p in (template, output, cache_path, lock_path)}) != 4:
+        raise InvoiceError("模板、汇总表、锁文件和缓存路径必须不同")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        run_log.detail("waiting_for_lock", file=str(lock_path))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run_log.detail("lock_acquired")
+        return import_locked(expense, template, output, cache_path, run_log=run_log)
+
+
+def scan_invoices(expense, history, cache, *, run_log: ImportLog):
+    updated_cache = cache.copy()
+    pending = {}
+    enriched = {}
+    fingerprints = {number: fingerprint(rows) for number, rows in history.items()}
+    legacy = {number: fingerprint(rows, include_buyer=False) for number, rows in history.items()
+              if not rows[0][BUYER_COLUMNS]}
+    verified_projects = {
+        number: projects for number, _, published, projects in cache.values()
+        if legacy.get(number, fingerprints.get(number)) == published
+    }
+    counts = run_log.counts
+    errors = []
+    present_numbers = set()
+    run_log.detail("scan_started", directory=str(expense))
+    for path in sorted(expense.iterdir()):
+        if path.suffix.lower() != ".pdf":
+            continue
+        run_log.detail("pdf_found", file=path.name)
+        try:
+            match = FILENAME.fullmatch(normalize("NFC", path.name))
+            if not match or not path.is_file() or path.is_symlink():
+                raise InvoiceError("需要普通 PDF 文件，命名为「费用类别_20位发票号码.pdf」")
+            category, number = match.group("category", "number")
+            if not category.strip() or category.strip() != category:
+                raise InvoiceError("费用类别为空或前后有空格")
+            present_numbers.add(number)
+            data = path.read_bytes()
+            digest = sha256(data).hexdigest()
+            entry = updated_cache.get(digest)
+            if entry and entry[:3] == [number, category, fingerprints.get(number)]:
+                counts["files_skipped"] += 1
+                run_log.detail("pdf_skipped", file=path.name, invoice_number=number, reason="cache_hit")
+                continue
+            run_log.detail("pdf_parse_started", file=path.name, invoice_number=number)
+            rows = parse_invoice(data, number, category)
+            counts["pdfs_parsed"] += 1
+            run_log.detail("pdf_parsed", file=path.name, invoice_number=number, rows=len(rows))
+            current = fingerprint(rows)
+            projects = fingerprint(rows, include_projects=True)
+            if number in fingerprints:
+                historical = number in legacy
+                comparison = fingerprint(rows, include_buyer=False) if historical else current
+                known_projects = (fingerprint(rows, include_projects=True, include_buyer=False)
+                                  if historical else projects)
+                if (comparison != (legacy[number] if historical else fingerprints[number])
+                        or (number in verified_projects and known_projects != verified_projects[number])):
+                    raise InvoiceError(f"发票 {number} 已存在，但票面信息、金额、税率或费用类别冲突")
+                if historical:
+                    enriched[number] = rows[0][BUYER_COLUMNS:]
+                    fingerprints[number] = current
+                    del legacy[number]
+                counts["files_skipped"] += 1
+                run_log.detail("pdf_skipped", file=path.name, invoice_number=number, reason="duplicate_invoice")
+            else:
+                pending[number] = rows
+                fingerprints[number] = current
+                run_log.detail("invoice_staged", invoice_number=number, rows=len(rows))
+            verified_projects[number] = projects
+            updated_cache[digest] = [number, category, current, projects]
+        except (OSError, ValueError) as error:
+            errors.append(f"{path.name}：{error}")
+            counts["files_failed"] += 1
+            run_log.detail("pdf_rejected", file=path.name, error=str(error))
+    return pending, enriched, updated_cache, present_numbers, errors
+
+
+def import_locked(expense, template, output, cache_path, *, run_log: ImportLog):
+    template_rows = read_csv(template, template=True)
+    run_log.detail("template_loaded", rows=len(template_rows))
+    existing = read_csv(output) if output.exists() else []
+    run_log.detail("history_loaded", rows=len(existing))
+    history = defaultdict(list)
+    for row in existing:
+        history[row[2]].append(row)
+    cache = load_cache(cache_path)
+    run_log.detail("cache_loaded", entries=len(cache))
+    pending, enriched, updated_cache, present_numbers, errors = scan_invoices(expense, history, cache, run_log=run_log)
+    if errors:
+        raise InvoiceError("校验未通过，汇总表和缓存未更新：\n" + "\n".join(errors))
+
+    counts = run_log.counts
+    for number, buyer in enriched.items():
+        for row in history[number]:
+            row[BUYER_COLUMNS:] = buyer
+    newly_booked = [row for row in existing if row[1] == "false" and row[2] not in present_numbers]
+    booked_numbers = sorted({row[2] for row in newly_booked})
+    run_log.detail("booking_checked", invoices=booked_numbers, rows=len(newly_booked))
+    for row in newly_booked:
+        row[1] = "true"
+
+    new_rows = [row for rows in pending.values() for row in rows]
+    new_rows.sort(key=lambda row: (row[3], row[2], Decimal(row[5])))
+    sequence = max(int(row[0]) for row in [*template_rows, *existing])
+    for sequence, row in enumerate(new_rows, sequence + 1):
+        row[0] = str(sequence)
+    if newly_booked or new_rows or enriched or not output.exists():
+        run_log.detail("csv_write_started", file=str(output))
+        with atomic_text_writer(output) as stream:
+            writer = csv.writer(stream, lineterminator="\r\n")
+            writer.writerow(HEADERS)
+            writer.writerows(existing)
+            writer.writerows(new_rows)
+        run_log.csv_written = True
+        counts["invoices_added"] = len(pending)
+        counts["rows_added"] = len(new_rows)
+        counts["invoices_booked"] = len(booked_numbers)
+        counts["rows_booked"] = len(newly_booked)
+        run_log.detail("csv_written", rows=len(existing) + len(new_rows))
+    else:
+        run_log.detail("csv_unchanged")
+    if updated_cache != cache:
+        run_log.detail("cache_write_started", file=str(cache_path))
+        with atomic_text_writer(cache_path) as stream:
+            json.dump({"version": CACHE_VERSION, "files": updated_cache}, stream, indent=2, ensure_ascii=False)
+        run_log.cache_written = True
+        run_log.detail("cache_written", entries=len(updated_cache))
+    else:
+        run_log.detail("cache_unchanged")
+    return counts["invoices_added"], counts["rows_added"], counts["files_skipped"], counts["pdfs_parsed"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="暂存数电发票供网页确认，或按原有流程更新 CSV")
+    parser.add_argument("--path", type=Path, help="相对于运行目录的原始发票文件或目录")
+    parser.add_argument("--type", choices=("expense", "sales"), help="默认发票类型：expense 进项，sales 销项")
+    legacy = parser.add_argument_group("原有 CSV 导入选项")
+    legacy.add_argument("--expense", type=Path)
+    legacy.add_argument("--template", type=Path)
+    legacy.add_argument("--output", type=Path)
+    legacy.add_argument("--cache", type=Path)
+    legacy.add_argument("--debug", action="store_true", help="在 JSON 日志中记录详细处理过程")
+    args = parser.parse_args()
+    if (args.path is None) != (args.type is None):
+        parser.error("--path 和 --type 必须一起指定")
+    if args.path is not None:
+        if any((args.expense, args.template, args.output, args.cache, args.debug)):
+            parser.error("--path 和 --type 不能与 CSV 导入选项同时使用")
+        from .upload import prepare_local_import
+
+        try:
+            batch = prepare_local_import(ARCHIVE_ROOT, args.path, args.type)
+        except (ValueError, OSError) as error:
+            print(f"暂存失败：{error}", file=sys.stderr)
+            return 1
+        print(f"批次 {batch} 已暂存。请登录网页，在「发票台账 → 待确认导入」逐张审核类型和推荐的发票类别。")
+        print("确认后，归档副本将命名为「发票类别_发票号码.pdf」并加入发票列表；原文件不变。")
+        return 0
+
+    args.expense = args.expense or INVOICE_ROOT / "expense"
+    args.template = args.template or TEMPLATE
+    args.output = args.output or OUTPUT
+    cache = args.cache or args.output.with_name(f".{args.output.name}.cache.json")
+    started = datetime.now(UTC)
+    log_path = LOG_DIR / f"import-{started:%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:8]}.json"
+    run_log = ImportLog(debug=args.debug)
+    failure = None
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with atomic_text_writer(log_path) as stream:
+            try:
+                import_invoices(args.expense, args.template, args.output, cache, run_log=run_log)
+            except (OSError, ValueError, csv.Error) as error:
+                failure = {"type": type(error).__name__, "message": str(error)}
+                if args.debug:
+                    run_log.detail("import_failed", traceback=format_exc())
+                print(f"导入失败：{error}", file=sys.stderr)
+            log_document = {
+                "started_at": started.isoformat(),
+                "finished_at": datetime.now(UTC).isoformat(),
+                "status": "failed" if failure is not None else "success",
+                "debug": args.debug,
+                "expense": str(args.expense),
+                "template": str(args.template),
+                "output": str(args.output),
+                "result": {**run_log.counts, "csv_written": run_log.csv_written, "cache_written": run_log.cache_written},
+                "error": failure,
+            }
+            if args.debug:
+                log_document["events"] = run_log.events
+            json.dump(log_document, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+    except OSError as error:
+        print(f"JSON 日志写入失败（{log_path}）：{error}", file=sys.stderr)
+        if run_log.csv_written or run_log.cache_written:
+            print("汇总表或缓存已更新；请在修复日志路径后重新运行。", file=sys.stderr)
+        return 1
+    if failure is not None:
+        print(f"日志：{log_path}", file=sys.stderr)
+        return 1
+    counts = run_log.counts
+    invoices, rows = counts["invoices_added"], counts["rows_added"]
+    skipped, parsed = counts["files_skipped"], counts["pdfs_parsed"]
+    print(f"新增 {invoices} 张发票（{rows} 行），跳过 {skipped} 个已导入或重复文件，本次解析 {parsed} 个 PDF。")
+    print(args.output)
+    print(f"日志：{log_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
