@@ -1,5 +1,6 @@
 from collections import Counter
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from html import unescape
 from io import BytesIO, StringIO
 import json
 from os import environ, link
@@ -8,7 +9,7 @@ import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.parse import parse_qs, urlsplit
 
 from openpyxl import load_workbook
 import pymupdf
@@ -16,7 +17,7 @@ import pymupdf
 from app import create_app, load_env_file
 from src.sr_invoice import import_invoices as importer
 from src.sr_invoice.import_invoices import fingerprint
-from src.sr_invoice.invoice_db import connect, list_invoices
+from src.sr_invoice.invoice_db import connect, insert_invoice, list_invoices
 from src.sr_invoice.recommend import recommend_category
 
 
@@ -182,6 +183,115 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertIn("invoice_type=sales", changed.request.url)
         self.assertNotIn(self.number, changed.get_data(as_text=True))
 
+    def test_tab_filters_use_current_invoice_type_and_export_matching_rows(self):
+        csrf = self.login()
+        cases = (
+            ("expense", "进项", 100, "办公用品", "普通数电票", "seller", "进项供应商", 10),
+            ("sales", "销项", 200, "技术服务", "专用数电票", "buyer", "销项客户", 13),
+        )
+        with connect(self.database) as db:
+            for direction, _, start, category, kind, _, party, column in cases:
+                for offset, overrides in enumerate((
+                    {}, {8: "其他类别"}, {12: "其他种类"}, {column: party + "分公司"},
+                )):
+                    rows = self.parsed_rows(b"", str(start + offset), category)
+                    for row in rows:
+                        for index, value in {12: kind, column: party, **overrides}.items():
+                            row[index] = value
+                    insert_invoice(db, rows, direction)
+
+        default = self.client.get("/invoices").get_data(as_text=True)
+        self.assertIn('aria-current="page">进项发票</a>', default)
+        self.assertNotIn(f'id="invoice-{self.uid("200")}"', default)
+        for direction, label, start, category, kind, party_field, party, _ in cases:
+            with self.subTest(tab=direction):
+                tab_url = re.search(rf'href="([^"]+)"[^>]*>{label}发票</a>', default)[1]
+                page = self.client.get(tab_url).get_data(as_text=True)
+                self.assertIn(f'aria-current="page">{label}发票</a>', page)
+                self.assertIn(f'<select name="{party_field}">', page)
+                other = "buyer" if party_field == "seller" else "seller"
+                self.assertNotIn(f'<select name="{other}">', page)
+                other_category = "技术服务" if direction == "expense" else "办公用品"
+                self.assertNotIn(f'<option value="{other_category}">', page)
+                self.assertIn(f'<option value="{party}分公司">', page)
+
+                filters = {
+                    "invoice_type": direction, "category": category, "kind": kind, party_field: party,
+                    "status": "pending", "q": party,
+                }
+                number = str(start)
+                uid = self.uid(number)
+                matched = self.client.get("/invoices", query_string=filters).get_data(as_text=True)
+                self.assertEqual(re.findall(r'<tr id="invoice-([^"]+)">', matched), [uid])
+                for value in (category, kind, party):
+                    self.assertIn(f'<option value="{value}" selected>', matched)
+
+                export_url = unescape(re.search(r'href="([^"]+)">导出 Excel</a>', matched)[1])
+                with self.client.get(export_url) as exported:
+                    rows = list(load_workbook(BytesIO(exported.data)).active.values)
+                self.assertEqual([row[1] for row in rows[1:]], [number])
+
+                response = self.client.post(
+                    f"/invoices/{uid}/status", query_string=filters,
+                    data={"csrf": csrf, "status": "booked"}, follow_redirects=True,
+                )
+                self.assertEqual(parse_qs(urlsplit(response.request.url).query), {
+                    key: [value] for key, value in filters.items()
+                })
+                self.assertIn(
+                    f'href="/invoices?invoice_type={direction}#invoice-list">清除筛选</a>',
+                    response.get_data(as_text=True),
+                )
+
+    def test_paginated_tabs_keep_filters_and_export_all_matching_invoices(self):
+        csrf = self.login()
+        with connect(self.database) as db:
+            for direction, numbers in (("expense", range(1, 24)), ("sales", range(101, 123))):
+                for number in numbers:
+                    category = "办公用品" if number == 122 else "餐费"
+                    insert_invoice(db, self.parsed_rows(b"", f"{number:020d}", category), direction)
+
+        def invoice_numbers(page):
+            return [int(number) for number in re.findall(r'title="查看发票原件">(\d+)</a>', page)]
+
+        def link_to(page, label):
+            return unescape(re.search(rf'href="([^"]+)"[^>]*>{label}</a>', page)[1])
+
+        default = self.client.get("/invoices").get_data(as_text=True)
+        self.assertIn('<option value="20" selected>20 条</option>', default)
+        self.assertEqual(invoice_numbers(default), list(range(23, 3, -1)))
+        last = self.client.get(link_to(default, "下一页")).get_data(as_text=True)
+        self.assertEqual(invoice_numbers(last), [3, 2, 1])
+        self.assertNotIn(">下一页</a>", last)
+
+        smaller = self.client.get("/invoices?page_size=10").get_data(as_text=True)
+        self.assertEqual(invoice_numbers(smaller), list(range(23, 13, -1)))
+        sales_url = link_to(smaller, "销项发票")
+        self.assertEqual(parse_qs(urlsplit(sales_url).query), {"invoice_type": ["sales"], "page_size": ["10"]})
+
+        filters = {"invoice_type": "sales", "page_size": "10", "category": "餐费", "status": "pending"}
+        first = self.client.get("/invoices", query_string=filters).get_data(as_text=True)
+        self.assertEqual(invoice_numbers(first), list(range(121, 111, -1)))
+        second_url = link_to(first, "下一页")
+        second = self.client.get(second_url).get_data(as_text=True)
+        self.assertEqual(invoice_numbers(second), list(range(111, 101, -1)))
+        self.assertEqual(parse_qs(urlsplit(second_url).query), {**{k: [v] for k, v in filters.items()}, "page": ["2"]})
+
+        with self.client.get(link_to(second, "导出 Excel")) as exported:
+            rows = list(load_workbook(BytesIO(exported.data)).active.values)
+        self.assertEqual([int(row[1]) for row in rows[1:]], list(range(121, 100, -1)))
+
+        third = self.client.get(link_to(second, "下一页")).get_data(as_text=True)
+        self.assertEqual(invoice_numbers(third), [101])
+        uid = self.uid(f"{101:020d}")
+        edit = self.client.get("/invoices", query_string={**filters, "page": "3", "edit": uid}).get_data(as_text=True)
+        self.assertIn('id="invoice-edit-form"', edit)
+        response = self.client.post(
+            f"/invoices/{uid}/status", query_string={**filters, "page": "3"},
+            data={"csrf": csrf, "status": "booked"}, follow_redirects=True,
+        )
+        self.assertEqual(invoice_numbers(response.get_data(as_text=True)), list(range(111, 101, -1)))
+
     def test_same_invoice_in_both_categories_is_rejected_even_with_matching_hash(self):
         self.add_invoice()
         self.add_invoice("sales")
@@ -240,7 +350,7 @@ class InvoiceAppTests(unittest.TestCase):
         expense_uid, sales_uid = self.uid(), self.uid(sales_number)
         self.assertNotEqual(expense_uid, sales_uid)
 
-        page = self.client.get("/invoices").get_data(as_text=True)
+        page = self.client.get("/invoices?invoice_type=sales").get_data(as_text=True)
         self.assertNotIn("内部编码", page)
         self.assertIn(f'href="/invoices/{sales_uid}/file"', page)
         self.assertIn("<th scope=\"col\">发票种类</th>", page)
@@ -276,7 +386,7 @@ class InvoiceAppTests(unittest.TestCase):
             self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
         uid = self.uid()
         edit_url = f"/invoices/{uid}/edit"
-        filters = "?q=测试销售方&status=booked&invoice_type=all"
+        filters = "?q=测试销售方&status=booked&invoice_type=expense"
         with connect(self.database) as db:
             db.execute("INSERT INTO invoices (number, issued, category, seller, seller_id, kind) "
                        "VALUES ('2', '', '', '', '', '数电票(专用发票)')")
@@ -308,7 +418,8 @@ class InvoiceAppTests(unittest.TestCase):
             **fields, "action": "save", "category": "服务费", "buyer": "不应修改",
         })
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(unquote(response.location), f"/invoices{filters}#invoice-{uid}")
+        self.assertEqual(response.location, f"/invoices?invoice_type=sales#invoice-{uid}")
+        self.assertIn(f'id="invoice-{uid}"', self.client.get(response.location).get_data(as_text=True))
         self.client = create_app(
             self.database, self.folder, "test-password", selection_cache=self.selection_cache,
         ).test_client()

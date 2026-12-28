@@ -11,6 +11,17 @@
   {% endfor %}
 </select>
 {% endmacro %}
+{% macro filter_select(field, label, values, selected) %}
+<label><span class="sr-only">{{ label }}</span>
+  <select name="{{ field }}">
+    <option value="">全部{{ label }}</option>
+    {% if selected and selected not in values %}<option value="{{ selected }}" selected>{{ selected }}</option>{% endif %}
+    {% for value in values %}
+    <option value="{{ value }}"{% if selected == value %} selected{% endif %}>{{ value }}</option>
+    {% endfor %}
+  </select>
+</label>
+{% endmacro %}
 {% block content %}
 <main>
   <section class="hero">
@@ -20,7 +31,7 @@
         <h1>发票台账</h1>
         <p class="lead">导入本地发票，集中管理入账状态。</p>
       </div>
-      <form method="post" action="{{ url_for('.scan', q=query, status=status, invoice_type=invoice_type) }}" class="import-form">
+      <form method="post" action="{{ url_for('.scan', **row_url_args) }}" class="import-form">
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
         <button type="submit" class="primary">扫描并导入</button>
         <p>上传归档：<code>{{ archive }}/</code></p>
@@ -62,33 +73,41 @@
       <div class="card"><dt>待入账</dt><dd>{{ total - booked }}</dd></div>
       <div class="card"><dt>已入账</dt><dd>{{ booked }}</dd></div>
     </dl>
-    <section class="card register" aria-labelledby="invoice-heading">
+    <section id="invoice-list" class="card register" aria-labelledby="invoice-heading">
+      <nav class="invoice-tabs" aria-label="发票列表切换">
+        {% for key, label in invoice_types.items() %}
+        <a href="{{ url_for('.dashboard', invoice_type=key, _anchor='invoice-list', **size_url_args) }}"{% if invoice_type == key %} aria-current="page"{% endif %}>{{ label }}发票</a>
+        {% endfor %}
+      </nav>
       <div class="register-head">
         <div>
-          <h2 id="invoice-heading">发票列表</h2>
-          <p class="muted">显示 {{ invoices|length }} 张发票</p>
+          <h2 id="invoice-heading">{{ invoice_types[invoice_type] }}发票列表</h2>
+          <p class="muted">{% if invoices %}显示第 {{ offset + 1 }}–{{ offset + invoices|length }} 张，共 {{ match_total }} 张发票{% else %}显示 0 张发票{% endif %}</p>
         </div>
-        <form class="filters" method="get" action="{{ url_for('.dashboard') }}">
+        <form class="filters" method="get" action="{{ url_for('.dashboard', _anchor='invoice-list') }}">
+          <input type="hidden" name="invoice_type" value="{{ invoice_type }}">
           <label><span class="sr-only">搜索发票</span>
-            <input type="search" name="q" value="{{ query }}" placeholder="发票号码、销售方或发票类别">
+            <input type="search" name="q" value="{{ filters.q }}" placeholder="{{ '发票号码、购销方或发票类别' if invoice_type == 'sales' else '发票号码、销售方或发票类别' }}">
           </label>
           <label><span class="sr-only">入账状态</span>
             <select name="status">
-              <option value="all"{% if status == 'all' %} selected{% endif %}>全部状态</option>
-              <option value="pending"{% if status == 'pending' %} selected{% endif %}>待入账</option>
-              <option value="booked"{% if status == 'booked' %} selected{% endif %}>已入账</option>
+              <option value="all"{% if filters.status == 'all' %} selected{% endif %}>全部状态</option>
+              <option value="pending"{% if filters.status == 'pending' %} selected{% endif %}>待入账</option>
+              <option value="booked"{% if filters.status == 'booked' %} selected{% endif %}>已入账</option>
             </select>
           </label>
-          <label><span class="sr-only">发票类型</span>
-            <select name="invoice_type">
-              <option value="all"{% if invoice_type == 'all' %} selected{% endif %}>全部类型</option>
-              {% for key, label in invoice_types.items() %}
-              <option value="{{ key }}"{% if invoice_type == key %} selected{% endif %}>{{ label }}</option>
+          {{ filter_select('category', '发票类别', filter_options.category, filters.category) }}
+          {{ filter_select('kind', '发票种类', filter_options.kind, filters.kind) }}
+          {{ filter_select(party, party_label, filter_options[party], filters[party]) }}
+          <label class="page-size"><span>每页</span>
+            <select name="page_size" aria-label="每页发票条数">
+              {% for size in page_sizes %}
+              <option value="{{ size }}"{% if page_size == size %} selected{% endif %}>{{ size }} 条</option>
               {% endfor %}
             </select>
           </label>
           <button type="submit" class="secondary">筛选</button>
-          {% if invoices %}<a class="secondary button-link" href="{{ url_for('.export', q=query, status=status, invoice_type=invoice_type) }}">导出 Excel</a>{% endif %}
+          {% if invoices %}<a class="secondary button-link" href="{{ url_for('.export', **filter_url_args) }}">导出 Excel</a>{% endif %}
         </form>
       </div>
       {% if invoices %}
@@ -140,20 +159,20 @@
             <td>
               {% if editing %}
               {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
-              <form id="invoice-edit-form" class="invoice-actions" method="post" action="{{ url_for('.edit_invoice', uid=invoice.uid, q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">
+              <form id="invoice-edit-form" class="invoice-actions" method="post" action="{{ url_for('.edit_invoice', uid=invoice.uid, _anchor=row_anchor, **row_url_args) }}">
                 <input type="hidden" name="csrf" value="{{ session.csrf }}">
                 <button type="submit" name="action" value="save" class="primary">保存</button>
-                <a class="secondary button-link" href="{{ url_for('.dashboard', q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">取消</a>
+                <a class="secondary button-link" href="{{ url_for('.dashboard', _anchor=row_anchor, **row_url_args) }}">取消</a>
               </form>
               {% else %}
               <div class="invoice-actions">
-                <form method="post" action="{{ url_for('.change_status', uid=invoice.uid, q=query, status=status, invoice_type=invoice_type) }}">
+                <form method="post" action="{{ url_for('.change_status', uid=invoice.uid, **row_url_args) }}">
                   <input type="hidden" name="csrf" value="{{ session.csrf }}">
                   <button class="secondary" type="submit" name="status" value="{{ 'pending' if invoice.booked else 'booked' }}">
                     {{ '改为待入账' if invoice.booked else '标记已入账' }}
                   </button>
                 </form>
-                <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, q=query, status=status, invoice_type=invoice_type, _anchor=row_anchor) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
+                <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, _anchor=row_anchor, **row_url_args) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
               </div>
               {% endif %}
             </td>
@@ -162,10 +181,17 @@
           </tbody>
         </table>
       </div>
-      {% elif total %}
-      <p class="empty">没有符合条件的发票。<a href="{{ url_for('.dashboard') }}">清除筛选</a></p>
+      {% if page_count > 1 %}
+      <nav class="pagination" aria-label="发票列表分页">
+        {% if page > 1 %}<a class="secondary button-link" rel="prev" href="{{ url_for('.dashboard', page=page - 1 if page > 2 else none, _anchor='invoice-list', **list_url_args) }}">上一页</a>{% endif %}
+        <span class="muted">第 {{ page }} 页，共 {{ page_count }} 页</span>
+        {% if page < page_count %}<a class="secondary button-link" rel="next" href="{{ url_for('.dashboard', page=page + 1, _anchor='invoice-list', **list_url_args) }}">下一页</a>{% endif %}
+      </nav>
+      {% endif %}
+      {% elif tab_total %}
+      <p class="empty">没有符合条件的发票。<a href="{{ url_for('.dashboard', invoice_type=invoice_type, _anchor='invoice-list', **size_url_args) }}">清除筛选</a></p>
       {% else %}
-      <p class="empty">暂无发票。将 PDF 放到扫描目录，然后点击「扫描并导入」。</p>
+      <p class="empty">暂无{{ invoice_types[invoice_type] }}发票。将 PDF 放到扫描目录，然后点击「扫描并导入」。</p>
       {% endif %}
     </section>
   </div>

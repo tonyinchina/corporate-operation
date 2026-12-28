@@ -28,6 +28,23 @@ EXPORT_HEADERS = [
 
 SELECTION_CACHE_LOCK = Lock()
 SELECTION_FIELDS = ("invoice_type", "kind", "category")
+FILTER_FIELDS = ("q", "status", "invoice_type", "category", "kind", "seller", "buyer")
+COUNTERPARTIES = {"expense": ("seller", "销售方"), "sales": ("buyer", "购买方")}
+DEFAULT_PAGE_SIZE = 20
+PAGE_SIZES = (10, DEFAULT_PAGE_SIZE, 50, 100)
+
+
+def pagination_args() -> tuple[int, int]:
+    page = request.args.get("page", default=None, type=int) if "page" in request.args else 1
+    page_size = (
+        request.args.get("page_size", default=None, type=int)
+        if "page_size" in request.args else DEFAULT_PAGE_SIZE
+    )
+    if page is None or page < 1:
+        abort(400, description="发票列表页码无效。")
+    if page_size is None or page_size not in PAGE_SIZES:
+        abort(400, description="发票列表每页条数无效。")
+    return page, page_size
 
 
 def validate_options(values: object) -> list[str]:
@@ -92,44 +109,80 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             options["category"] = sorted([*options["category"], current])
         return options
 
-    def filtered_invoices():
-        invoices = list_invoices(database)
-        query = request.args.get("q", "").strip()
+    def filter_args():
         status = request.args.get("status", "all")
-        invoice_type = request.args.get("invoice_type", "all")
+        invoice_type = request.args.get("invoice_type", "expense")
+        if invoice_type == "all":
+            invoice_type = "expense"
         if status not in {"all", "booked", "pending"}:
             abort(400, description="发票状态筛选无效。")
-        if invoice_type != "all" and invoice_type not in INVOICE_TYPES:
+        if invoice_type not in INVOICE_TYPES:
             abort(400, description="发票类型筛选无效。")
-        matched = [
+        party, _ = COUNTERPARTIES[invoice_type]
+        return {
+            "q": request.args.get("q", "").strip(), "status": status, "invoice_type": invoice_type,
+            **{field: request.args.get(field, "") for field in ("category", "kind", party)},
+        }
+
+    def filtered_invoices(invoices, filters):
+        invoice_type = filters["invoice_type"]
+        status = filters["status"]
+        query = filters["q"].casefold()
+        party, _ = COUNTERPARTIES[invoice_type]
+        exact = {field: filters[field] for field in ("invoice_type", "category", "kind", party) if filters[field]}
+        search_fields = ("number", "seller", "category") + (("buyer",) if party == "buyer" else ())
+        return [
             invoice for invoice in invoices
             if (status == "all" or invoice["booked"] == (status == "booked"))
-            and (invoice_type == "all" or invoice["invoice_type"] == invoice_type)
-            and any(query.casefold() in invoice[key].casefold() for key in ("number", "seller", "category"))
+            and all(invoice[field] == value for field, value in exact.items())
+            and any(query in invoice[field].casefold() for field in search_fields)
         ]
-        return invoices, matched, {"q": query, "status": status, "invoice_type": invoice_type}
 
     def render_dashboard(error=None, *, edit_uid=None, edit_values=None, options=None, proposed_category=None):
-        invoices, matched, filters = filtered_invoices()
+        filters = filter_args()
+        page, page_size = pagination_args()
+        invoice_type = filters["invoice_type"]
+        party, party_label = COUNTERPARTIES[invoice_type]
+        invoices = list_invoices(database)
+        tab_invoices = [invoice for invoice in invoices if invoice["invoice_type"] == invoice_type]
+        matched = filtered_invoices(invoices, filters)
+        match_total = len(matched)
+        page_count = max(1, (match_total + page_size - 1) // page_size)
+        page = min(page, page_count)
+        filter_options = {
+            field: sorted({invoice[field] for invoice in tab_invoices if invoice[field]})
+            for field in ("category", "kind", party)
+        }
         if edit_uid is not None:
-            invoice = next((invoice for invoice in matched if invoice["uid"] == edit_uid), None)
-            if invoice is None:
+            edit_index = next((index for index, invoice in enumerate(matched) if invoice["uid"] == edit_uid), None)
+            if edit_index is None:
                 abort(404, description="当前列表找不到该发票。")
+            page = edit_index // page_size + 1
+            invoice = matched[edit_index]
             if options is None:
                 options = edit_options(invoice)
             if edit_values is None:
                 edit_values = {field: invoice[field] for field in SELECTION_FIELDS}
         booked = sum(invoice["booked"] for invoice in invoices)
+        offset = (page - 1) * page_size
+        filter_url_args = {key: value for key, value in filters.items() if value}
+        size_url_args = {"page_size": page_size} if page_size != DEFAULT_PAGE_SIZE else {}
+        list_url_args = {**filter_url_args, **size_url_args}
+        row_url_args = {**list_url_args, "page": page} if page > 1 else list_url_args
         return render_template(
-            "invoices/dashboard.html", invoices=matched, total=len(invoices), booked=booked,
-            archive=f"{archive.parent.name}/{archive.name}", query=filters["q"], status=filters["status"],
-            invoice_type=filters["invoice_type"], invoice_types=INVOICE_TYPES, error=error,
+            "invoices/dashboard.html", invoices=matched[offset:offset + page_size], total=len(invoices), booked=booked,
+            tab_total=len(tab_invoices), archive=f"{archive.parent.name}/{archive.name}",
+            filters=filters, filter_url_args=filter_url_args, size_url_args=size_url_args,
+            list_url_args=list_url_args, row_url_args=row_url_args, match_total=match_total,
+            page=page, page_count=page_count, page_size=page_size, page_sizes=PAGE_SIZES, offset=offset,
+            filter_options=filter_options, party=party, party_label=party_label,
+            invoice_type=invoice_type, invoice_types=INVOICE_TYPES, error=error,
             local_batches=list_local_drafts(archive), edit_uid=edit_uid, edit_values=edit_values,
             options=options, proposed_category=proposed_category,
         )
 
     def back_to_dashboard(anchor=None):
-        filters = {key: request.args[key] for key in ("q", "status", "invoice_type") if key in request.args}
+        filters = {key: request.args[key] for key in (*FILTER_FIELDS, "page", "page_size") if key in request.args}
         return redirect(url_for(".dashboard", _anchor=anchor, **filters), code=303)
 
     @invoices_blueprint.get("/invoices")
@@ -255,6 +308,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
     @invoices_blueprint.post("/invoices/<uid>/edit")
     def edit_invoice(uid):
+        _, page_size = pagination_args()
         matches = list_invoices(database, uid=uid)
         if not matches:
             abort(404, description="找不到该发票。")
@@ -283,6 +337,17 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         if not save_invoice_edit(database, uid, values["invoice_type"], values["kind"], values["category"]):
             abort(404, description="找不到该发票。")
         flash("已保存发票分类。")
+        if values["invoice_type"] != invoice["invoice_type"]:
+            invoice_type = values["invoice_type"]
+            target_invoices = (item for item in list_invoices(database) if item["invoice_type"] == invoice_type)
+            target_index = next((index for index, item in enumerate(target_invoices) if item["uid"] == uid), None)
+            target_page = target_index // page_size + 1 if target_index is not None else 1
+            return redirect(url_for(
+                ".dashboard", invoice_type=invoice_type,
+                page_size=page_size if page_size != DEFAULT_PAGE_SIZE else None,
+                page=target_page if target_page > 1 else None,
+                _anchor=f"invoice-{uid}" if target_index is not None else "invoice-list",
+            ), code=303)
         return back_to_dashboard(anchor=f"invoice-{uid}")
 
     @invoices_blueprint.get("/invoices/<uid>/file")
@@ -303,7 +368,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
     @invoices_blueprint.get("/invoices/export")
     def export():
-        _, matched, _ = filtered_invoices()
+        matched = filtered_invoices(list_invoices(database), filter_args())
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "发票列表"
