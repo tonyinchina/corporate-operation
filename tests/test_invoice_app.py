@@ -467,7 +467,9 @@ class InvoiceAppTests(unittest.TestCase):
         page = self.client.get("/invoices?invoice_type=sales").get_data(as_text=True)
         self.assertNotIn("内部编码", page)
         self.assertIn(f'href="/invoices/{sales_uid}/view"', page)
-        viewer = self.client.get(f"/invoices/{sales_uid}/view").get_data(as_text=True)
+        with self.client.get(f"/invoices/{sales_uid}/view") as viewer_response:
+            viewer = viewer_response.get_data(as_text=True)
+            self.assertIn("frame-src 'self'", viewer_response.headers["Content-Security-Policy"])
         self.assertIn(f"<title>{sales_number}</title>", viewer)
         self.assertIn(f'src="/invoices/{sales_uid}/file"', viewer)
         self.assertEqual(self.client.get("/invoices/UNKNOWN/view").status_code, 404)
@@ -478,6 +480,7 @@ class InvoiceAppTests(unittest.TestCase):
             self.assertEqual(original.mimetype, "application/pdf")
             self.assertEqual(original.data, sales_number.encode())
             self.assertNotIn("attachment", original.headers["Content-Disposition"])
+            self.assertIn("frame-ancestors 'self'", original.headers["Content-Security-Policy"])
         self.assertEqual(self.client.get("/invoices/UNKNOWN/file").status_code, 404)
 
         with self.client.get("/invoices/export?invoice_type=sales&q=00000") as exported:

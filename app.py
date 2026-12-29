@@ -53,10 +53,12 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         script_policy = "script-src 'self'; " if request.blueprint == "invoices" else ""
+        frame_policy = "frame-src 'self'; " if request.endpoint == "invoices.original_view" else ""
+        frame_ancestors = "'self'" if request.endpoint == "invoices.original" else "'none'"
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; style-src 'self'; img-src 'self'; "
-            f"{script_policy}"
-            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+            f"{script_policy}{frame_policy}"
+            f"form-action 'self'; frame-ancestors {frame_ancestors}; base-uri 'none'"
         )
         return response
 
