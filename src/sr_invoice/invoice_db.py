@@ -124,8 +124,7 @@ def insert_invoice(db, rows, invoice_type):
     """, ((r[2], r[5], r[4], r[6], r[7], r[9]) for r in rows))
 
 
-def import_folder(database, *roots):
-    run_log = ImportLog()
+def import_folder(database, *roots, run_log: ImportLog, archive: Path):
     with connect(database) as db:
         db.execute("BEGIN IMMEDIATE")
         history, types = load_history(db)
@@ -139,14 +138,20 @@ def import_folder(database, *roots):
         for root in roots:
             for invoice_type in INVOICE_TYPES:
                 folder = root / invoice_type
+                first_file = len(run_log.files)
                 found, enriched, updated_cache, present, rejected = scan_invoices(
-                    folder, history, updated_cache, run_log=run_log,
+                    folder, history, updated_cache, run_log=run_log, invoice_type=invoice_type,
+                    archived=root == archive,
                 )
                 errors.extend(f"{invoice_type}/{error}" for error in rejected)
-                errors.extend(
-                    f"{invoice_type}/：发票 {number} 已归类为 {types[number]}，不能重复归类"
+                conflicts = {
+                    number: f"发票 {number} 已归类为 {types[number]}，不能重复归类"
                     for number in sorted(present & types.keys()) if types[number] != invoice_type
-                )
+                }
+                errors.extend(f"{invoice_type}/：{reason}" for reason in conflicts.values())
+                for entry in run_log.files[first_file:]:
+                    if entry.status != "rejected" and (reason := conflicts.get(entry.invoice_number or "")):
+                        entry.mark("rejected", reason)
                 for number, rows in found.items():
                     history[number] = pending[number] = rows
                     types[number] = invoice_type
@@ -166,6 +171,10 @@ def import_folder(database, *roots):
             ON CONFLICT(digest) DO UPDATE SET number = excluded.number, category = excluded.category,
                 published = excluded.published, projects = excluded.projects
         """, ((digest, *entry) for digest, entry in updated_cache.items() if cache.get(digest) != entry))
+    for entry in run_log.files:
+        if entry.status == "pending":
+            entry.mark("imported")
+    run_log.counts["invoices_added"] = len(pending)
     return len(pending), run_log.counts["files_skipped"]
 
 

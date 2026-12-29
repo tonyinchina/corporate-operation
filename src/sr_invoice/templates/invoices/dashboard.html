@@ -91,9 +91,25 @@
         </div>
         <form class="filters" method="get" action="{{ url_for('.dashboard', _anchor='invoice-list') }}">
           <input type="hidden" name="invoice_type" value="{{ invoice_type }}">
-          <label><span class="sr-only">搜索发票</span>
-            <input type="search" name="q" value="{{ filters.q }}" placeholder="{{ '发票号码、购销方或发票类别' if invoice_type == 'sales' else '发票号码、销售方或发票类别' }}">
+          <label class="month-filter"><span>开票月份</span>
+            <input type="month" name="issued_month" value="{{ filters.issued_month }}" placeholder="YYYY-MM" pattern="[0-9]{4}-(0[1-9]|1[0-2])">
           </label>
+          <details class="month-picker" hidden>
+            <summary>开票月份</summary>
+            <div class="month-picker-panel">
+              <div class="month-picker-year">
+                <button type="button" data-year-step="-1" aria-label="上一年">‹</button>
+                <span aria-live="polite"></span>
+                <button type="button" data-year-step="1" aria-label="下一年">›</button>
+              </div>
+              <div class="month-picker-grid">
+                {% for month in range(1, 13) %}
+                <button type="button" data-month="{{ '%02d'|format(month) }}">{{ month }}月</button>
+                {% endfor %}
+              </div>
+              <button type="button" data-month="">不限月份</button>
+            </div>
+          </details>
           <label><span class="sr-only">入账状态</span>
             <select name="status">
               <option value="all"{% if filters.status == 'all' %} selected{% endif %}>全部状态</option>
@@ -101,7 +117,7 @@
               <option value="booked"{% if filters.status == 'booked' %} selected{% endif %}>已入账</option>
             </select>
           </label>
-          {{ filter_select('category', '发票类别', filter_options.category, filters.category) }}
+          {{ filter_select('category', '发票科目', filter_options.category, filters.category) }}
           {{ filter_select('kind', '发票种类', filter_options.kind, filters.kind) }}
           {{ filter_select(party, party_label, filter_options[party], filters[party]) }}
           <label class="page-size"><span>每页</span>
@@ -111,7 +127,12 @@
               {% endfor %}
             </select>
           </label>
-          <button type="submit" class="secondary">筛选</button>
+          <div class="filter-search">
+            <label><span class="sr-only">搜索发票</span>
+              <input type="search" name="q" value="{{ filters.q }}" placeholder="{{ '发票号码、购销方或发票科目' if invoice_type == 'sales' else '发票号码、销售方或发票科目' }}">
+            </label>
+            <button type="submit" class="secondary">筛选</button>
+          </div>
         </form>
         {% if invoices %}
         <form id="invoice-booking-form" class="booking-actions" method="post" action="{{ url_for('.book_invoices', **row_url_args) }}">

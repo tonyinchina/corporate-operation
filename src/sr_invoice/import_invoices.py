@@ -2,7 +2,7 @@ import argparse
 import csv
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 import fcntl
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
 from traceback import format_exc
@@ -52,6 +53,27 @@ class InvoiceError(ValueError):
     pass
 
 
+class ImportLogError(OSError):
+    def __init__(self, path: Path, completed: bool):
+        super().__init__(f"JSON 日志写入失败（{path}）")
+        self.completed = completed
+
+
+@dataclass
+class FileImportResult:
+    original_filename: str
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    archive_filename: str | None = None
+    invoice_type: str | None = None
+    invoice_number: str | None = None
+    status: str = "pending"
+    reason: str | None = None
+
+    def mark(self, status: str, reason: str | None = None) -> None:
+        self.status = status
+        self.reason = reason
+
+
 @dataclass
 class ImportLog:
     debug: bool = False
@@ -62,6 +84,12 @@ class ImportLog:
     csv_written: bool = False
     cache_written: bool = False
     events: list[dict[str, object]] = field(default_factory=list)
+    files: list[FileImportResult] = field(default_factory=list)
+
+    def file(self, name: str, *, invoice_type: str | None = None) -> FileImportResult:
+        result = FileImportResult(name, invoice_type=invoice_type)
+        self.files.append(result)
+        return result
 
     def detail(self, event: str, **fields: object) -> None:
         if self.debug:
@@ -539,6 +567,51 @@ def atomic_text_writer(path):
             temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def write_import_log(operation: str, run_log: ImportLog, **metadata: object):
+    started = datetime.now(UTC)
+    log_path = LOG_DIR / f"import-{started:%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:8]}.json"
+    failure = None
+    completed = False
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with atomic_text_writer(log_path) as stream:
+            try:
+                yield log_path
+            except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
+                failure = error
+                if run_log.debug:
+                    run_log.detail("import_failed", traceback=format_exc())
+            else:
+                completed = True
+            for entry in run_log.files:
+                if entry.status == "pending":
+                    entry.mark("not_imported")
+            statuses = Counter(entry.status for entry in run_log.files)
+            document = {
+                "operation": operation,
+                "started_at": started.isoformat(),
+                "finished_at": datetime.now(UTC).isoformat(),
+                "status": "success" if completed else "failed",
+                "debug": run_log.debug,
+                **metadata,
+                "result": {
+                    **run_log.counts, "files_skipped": statuses["skipped"], "files_failed": statuses["rejected"],
+                    "csv_written": run_log.csv_written, "cache_written": run_log.cache_written,
+                },
+                "files": [asdict(entry) for entry in run_log.files],
+                "error": {"type": type(failure).__name__, "message": str(failure)} if failure is not None else None,
+            }
+            if run_log.debug:
+                document["events"] = run_log.events
+            json.dump(document, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+    except OSError as error:
+        raise ImportLogError(log_path, completed) from error
+    if failure is not None:
+        raise failure
+
+
 def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog | None = None):
     if run_log is None:
         run_log = ImportLog()
@@ -554,7 +627,7 @@ def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog
         return import_locked(expense, template, output, cache_path, run_log=run_log)
 
 
-def scan_invoices(expense, history, cache, *, run_log: ImportLog):
+def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False):
     updated_cache = cache.copy()
     pending = {}
     enriched = {}
@@ -572,12 +645,16 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog):
     for path in sorted(expense.iterdir()):
         if path.suffix.lower() != ".pdf":
             continue
+        file_result = run_log.file(path.name, invoice_type=invoice_type)
         run_log.detail("pdf_found", file=path.name)
         try:
             match = FILENAME.fullmatch(normalize("NFC", path.name))
             if not match or not path.is_file() or path.is_symlink():
                 raise InvoiceError("需要普通 PDF 文件，命名为「费用类别_20位发票号码.pdf」")
+            if archived:
+                file_result.archive_filename = path.name
             category, number = match.group("category", "number")
+            file_result.invoice_number = number
             if not category.strip() or category.strip() != category:
                 raise InvoiceError("费用类别为空或前后有空格")
             present_numbers.add(number)
@@ -586,6 +663,7 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog):
             entry = updated_cache.get(digest)
             if entry and entry[:3] == [number, category, fingerprints.get(number)]:
                 counts["files_skipped"] += 1
+                file_result.mark("skipped", "cache_hit")
                 run_log.detail("pdf_skipped", file=path.name, invoice_number=number, reason="cache_hit")
                 continue
             run_log.detail("pdf_parse_started", file=path.name, invoice_number=number)
@@ -607,6 +685,7 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog):
                     fingerprints[number] = current
                     del legacy[number]
                 counts["files_skipped"] += 1
+                file_result.mark("skipped", "duplicate_invoice")
                 run_log.detail("pdf_skipped", file=path.name, invoice_number=number, reason="duplicate_invoice")
             else:
                 pending[number] = rows
@@ -617,6 +696,7 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog):
         except (OSError, ValueError) as error:
             errors.append(f"{path.name}：{error}")
             counts["files_failed"] += 1
+            file_result.mark("rejected", str(error))
             run_log.detail("pdf_rejected", file=path.name, error=str(error))
     return pending, enriched, updated_cache, present_numbers, errors
 
@@ -658,6 +738,9 @@ def import_locked(expense, template, output, cache_path, *, run_log: ImportLog):
             writer.writerows(existing)
             writer.writerows(new_rows)
         run_log.csv_written = True
+        for entry in run_log.files:
+            if entry.status == "pending":
+                entry.mark("imported")
         counts["invoices_added"] = len(pending)
         counts["rows_added"] = len(new_rows)
         counts["invoices_booked"] = len(booked_numbers)
@@ -707,42 +790,21 @@ def main():
     args.template = args.template or TEMPLATE
     args.output = args.output or OUTPUT
     cache = args.cache or args.output.with_name(f".{args.output.name}.cache.json")
-    started = datetime.now(UTC)
-    log_path = LOG_DIR / f"import-{started:%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:8]}.json"
     run_log = ImportLog(debug=args.debug)
-    failure = None
+    log_path = None
     try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with atomic_text_writer(log_path) as stream:
-            try:
-                import_invoices(args.expense, args.template, args.output, cache, run_log=run_log)
-            except (OSError, ValueError, csv.Error) as error:
-                failure = {"type": type(error).__name__, "message": str(error)}
-                if args.debug:
-                    run_log.detail("import_failed", traceback=format_exc())
-                print(f"导入失败：{error}", file=sys.stderr)
-            log_document = {
-                "started_at": started.isoformat(),
-                "finished_at": datetime.now(UTC).isoformat(),
-                "status": "failed" if failure is not None else "success",
-                "debug": args.debug,
-                "expense": str(args.expense),
-                "template": str(args.template),
-                "output": str(args.output),
-                "result": {**run_log.counts, "csv_written": run_log.csv_written, "cache_written": run_log.cache_written},
-                "error": failure,
-            }
-            if args.debug:
-                log_document["events"] = run_log.events
-            json.dump(log_document, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.write("\n")
-    except OSError as error:
-        print(f"JSON 日志写入失败（{log_path}）：{error}", file=sys.stderr)
+        with write_import_log("csv", run_log, expense=str(args.expense), template=str(args.template),
+                              output=str(args.output)) as log_path:
+            import_invoices(args.expense, args.template, args.output, cache, run_log=run_log)
+    except ImportLogError as error:
+        print(f"{error}：{error.__cause__}", file=sys.stderr)
         if run_log.csv_written or run_log.cache_written:
             print("汇总表或缓存已更新；请在修复日志路径后重新运行。", file=sys.stderr)
         return 1
-    if failure is not None:
-        print(f"日志：{log_path}", file=sys.stderr)
+    except (OSError, ValueError, csv.Error) as error:
+        print(f"导入失败：{error}", file=sys.stderr)
+        if log_path is not None:
+            print(f"日志：{log_path}", file=sys.stderr)
         return 1
     counts = run_log.counts
     invoices, rows = counts["invoices_added"], counts["rows_added"]

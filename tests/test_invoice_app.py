@@ -3,7 +3,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from html import unescape
 from io import BytesIO, StringIO
 import json
-from os import environ, link
+from os import environ, link, replace
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -45,9 +45,14 @@ class InvoiceAppTests(unittest.TestCase):
         (self.folder / "sales").mkdir()
         self.database = root / "data" / "invoices.sqlite3"
         self.archive = self.database.parent / "invoices"
+        self.logs = root / "logs"
+        self.enterContext(patch.object(importer, "LOG_DIR", self.logs))
         self.selection_cache = root / "cache" / "invoice_selection.json"
         self.app = create_app(self.database, self.folder, "test-password", selection_cache=self.selection_cache)
         self.client = self.app.test_client()
+
+    def import_logs(self):
+        return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(self.logs.glob("*.json"))]
 
     def login_page(self):
         page = self.client.get("/login").get_data(as_text=True)
@@ -201,6 +206,7 @@ class InvoiceAppTests(unittest.TestCase):
             for direction, _, start, category, kind, _, party, column in cases:
                 for offset, overrides in enumerate((
                     {}, {8: "其他类别"}, {12: "其他种类"}, {column: party + "分公司"},
+                    {3: "2025-04-30"}, {3: "2026-05-01" if direction == "expense" else "2026-06-01"}, {3: ""},
                 )):
                     rows = self.parsed_rows(b"", str(start + offset), category)
                     for row in rows:
@@ -222,10 +228,19 @@ class InvoiceAppTests(unittest.TestCase):
                 other_category = "技术服务" if direction == "expense" else "办公用品"
                 self.assertNotIn(f'<option value="{other_category}">', page)
                 self.assertIn(f'<option value="{party}分公司">', page)
+                self.assertIn('<input type="month" name="issued_month" value=""', page)
+                self.assertIn('<option value="">全部发票科目</option>', page)
+                search_group = re.search(r'<div class="filter-search">(.*?)</div>', page, re.S)
+                self.assertIsNotNone(search_group)
+                search_field = "销售方" if direction == "expense" else "购销方"
+                self.assertRegex(search_group[1], re.compile(
+                    rf'<input type="search" name="q"[^>]*placeholder="发票号码、{search_field}或发票科目"'
+                    r'.*<button type="submit" class="secondary">筛选</button>', re.S,
+                ))
 
                 filters = {
                     "invoice_type": direction, "category": category, "kind": kind, party_field: party,
-                    "status": "pending", "q": party,
+                    "status": "pending", "q": party, "issued_month": "2026-04",
                 }
                 number = str(start)
                 uid = self.uid(number)
@@ -233,6 +248,7 @@ class InvoiceAppTests(unittest.TestCase):
                 self.assertEqual(re.findall(r'<tr id="invoice-([^"]+)">', matched), [uid])
                 for value in (category, kind, party):
                     self.assertIn(f'<option value="{value}" selected>', matched)
+                self.assertIn('<input type="month" name="issued_month" value="2026-04"', matched)
 
                 export_url = unescape(re.search(r'href="([^"]+)">导出 Excel</a>', matched)[1])
                 with self.client.get(export_url) as exported:
@@ -258,6 +274,10 @@ class InvoiceAppTests(unittest.TestCase):
                 for number in numbers:
                     category = "办公用品" if number == 122 else "餐费"
                     insert_invoice(db, self.parsed_rows(b"", f"{number:020d}", category), direction)
+            rows = self.parsed_rows(b"", f"{123:020d}", "餐费")
+            for row in rows:
+                row[3] = "2026-05-01"
+            insert_invoice(db, rows, "sales")
 
         def invoice_numbers(page):
             return [int(number) for number in re.findall(r'title="查看发票原件">(\d+)</a>', page)]
@@ -277,7 +297,10 @@ class InvoiceAppTests(unittest.TestCase):
         sales_url = link_to(smaller, "销项发票")
         self.assertEqual(parse_qs(urlsplit(sales_url).query), {"invoice_type": ["sales"], "page_size": ["10"]})
 
-        filters = {"invoice_type": "sales", "page_size": "10", "category": "餐费", "status": "pending"}
+        filters = {
+            "invoice_type": "sales", "page_size": "10", "category": "餐费", "status": "pending",
+            "issued_month": "2026-04",
+        }
         first = self.client.get("/invoices", query_string=filters).get_data(as_text=True)
         self.assertEqual(invoice_numbers(first), list(range(121, 111, -1)))
         second_url = link_to(first, "下一页")
@@ -663,6 +686,7 @@ class InvoiceAppTests(unittest.TestCase):
             self.assertEqual(importer.main(), 0)
         self.assertEqual(list_invoices(self.database), [])
         self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
+        self.assertEqual(self.import_logs(), [])
 
         self.assertEqual(self.client.get("/invoices").location, "/login")
         csrf = self.login()
@@ -690,6 +714,15 @@ class InvoiceAppTests(unittest.TestCase):
         for source, kind, category, number in zip(sources, ("expense", "sales"), ("办公用品", "服务费"), numbers):
             self.assertEqual(source.read_bytes(), number.encode())
             self.assertEqual((self.archive / kind / f"{category}_{number}.pdf").read_bytes(), number.encode())
+        failure, success = self.import_logs()
+        self.assertEqual([failure["status"], success["status"]], ["failed", "success"])
+        self.assertEqual((success["batch"], success["source"]), (url[2], "local"))
+        self.assertEqual(
+            [(entry["original_filename"], entry["archive_filename"], entry["invoice_type"], entry["status"])
+             for entry in success["files"]],
+            [("a-original.pdf", f"办公用品_{numbers[0]}.pdf", "expense", "imported"),
+             ("b-original.PDF", f"服务费_{numbers[1]}.pdf", "sales", "imported")],
+        )
 
     def test_cli_import_rejects_missing_flag_and_paths_outside_working_directory(self):
         outside = self.folder.parent / "outside.pdf"
@@ -782,6 +815,17 @@ class InvoiceAppTests(unittest.TestCase):
         with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
             self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
             parse.assert_not_called()
+        upload, duplicate, conflict, scan = self.import_logs()
+        self.assertEqual([(entry["original_filename"], entry["archive_filename"], entry["status"])
+                          for entry in upload["files"]], [
+            ("本地目录/子目录/任意文件名.PNG", archive.name, "imported"),
+            ("本地目录/复制件.png", None, "skipped"),
+            ("本地目录/.DS_Store", None, "rejected"),
+        ])
+        self.assertEqual(duplicate["files"][0]["status"], "skipped")
+        self.assertEqual(conflict["files"][0]["status"], "rejected")
+        self.assertEqual((scan["operation"], scan["files"][0]["archive_filename"], scan["files"][0]["status"]),
+                         ("scan", archive.name, "skipped"))
 
     def test_upload_does_not_overwrite_existing_archive_or_partially_import_batch(self):
         csrf = self.login()
@@ -879,3 +923,34 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 500)
         self.assertEqual(list((self.archive / "sales").iterdir()), [])
         self.assertEqual(list_invoices(self.database), [])
+        log, = self.import_logs()
+        self.assertEqual(log["status"], "failed")
+        self.assertIn("simulated archive failure", log["error"]["message"])
+        self.assertEqual([(entry["status"], entry["archive_filename"]) for entry in log["files"]],
+                         [("not_imported", None), ("rejected", None)])
+
+    def test_log_io_failure_does_not_hide_whether_import_committed(self):
+        csrf = self.login()
+        with patch("src.sr_invoice.upload.parse_invoice", return_value=self.parsed_rows(b"", self.number, "")):
+            preview = self.upload(csrf, [("original.pdf", b"pdf")]).location
+
+        self.logs.touch()
+        with self.assertLogs("app", level="ERROR"):
+            blocked = self.confirm(csrf, preview, (0, "sales", "办公用品"))
+        self.assertEqual(blocked.status_code, 500)
+        self.assertEqual(list_invoices(self.database), [])
+        self.assertEqual(list((self.archive / "sales").iterdir()), [])
+        self.logs.unlink()
+
+        def publish(source, destination):
+            if destination.parent == self.logs:
+                raise OSError("simulated log publication failure")
+            return replace(source, destination)
+
+        with patch.object(importer.os, "replace", side_effect=publish), self.assertLogs("app", level="ERROR"):
+            committed = self.confirm(csrf, preview, (0, "sales", "办公用品"))
+        self.assertEqual(committed.status_code, 303)
+        page = self.client.get(committed.location).get_data(as_text=True)
+        self.assertIn("导入已完成，但日志未能保存", page)
+        self.assertEqual(len(list_invoices(self.database)), 1)
+        self.assertEqual(list((self.archive / ".pending").iterdir()), [])

@@ -4,7 +4,6 @@
 .lead { font-size: clamp(17px, 3vw, 24px); color: #ccc; margin-top: 17px; }
 .import-form { text-align: right; }
 .import-form p { margin-top: 12px; color: #ccc; font-size: 14px; }
-input[type="search"] { border-radius: 9999px; min-width: 248px; }
 
 .upload-card { margin-bottom: 24px; }
 .upload-card .muted { margin-top: 8px; }
@@ -28,6 +27,16 @@ input[type="search"] { border-radius: 9999px; min-width: 248px; }
 .register-head { display: grid; gap: 17px; margin-bottom: 24px; }
 .filters, .booking-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; }
 .filters label { min-width: 0; max-width: min(100%, 256px); }
+.month-filter:not([hidden]), .filter-search { display: flex; align-items: center; gap: 8px; }
+.month-filter span { white-space: nowrap; }
+.month-filter input { min-width: 0; }
+.month-picker { position: relative; }
+.month-picker-panel { position: absolute; z-index: 1; top: 100%; left: 0; width: 220px; padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--canvas); }
+.month-picker-year { display: flex; justify-content: space-between; align-items: center; }
+.month-picker-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-block: 8px; }
+.month-picker button[aria-pressed="true"] { color: var(--canvas); background: var(--blue); }
+.filter-search { max-width: 100%; }
+.filter-search input { width: 248px; max-width: 100%; border-radius: 9999px; }
 .booking-actions button:disabled { opacity: .55; cursor: not-allowed; }
 .page-size { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .pagination { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
@@ -59,6 +68,4 @@ details li + li { margin-top: 8px; }
   .stats { gap: 8px; }
   .stats .card, .register { padding: 12px; }
   .stats dd { font-size: 34px; }
-  .filters label:first-of-type { width: 100%; max-width: none; }
-  input[type="search"] { min-width: 0; }
 }

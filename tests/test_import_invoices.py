@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 import csv
+from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
@@ -216,6 +217,14 @@ class ImportTests(unittest.TestCase):
             self.assertFalse(result["debug"])
             self.assertNotIn("events", result)
             self.assertEqual(result["result"]["invoices_added"], 1)
+            entry, = result["files"]
+            self.assertEqual((entry["original_filename"], entry["archive_filename"], entry["status"]),
+                             (first.name, None, "imported"))
+            start, seen, end = [datetime.fromisoformat(value) for value in
+                                (result["started_at"], entry["timestamp"], result["finished_at"])]
+            self.assertEqual(seen.utcoffset(), timedelta(0))
+            self.assertLessEqual(start, seen)
+            self.assertLessEqual(seen, end)
 
             duplicate = self.add_pdf(b"first", " (1)")
             self.assertEqual(self.run_cli("--debug")[0], 0)
@@ -229,6 +238,8 @@ class ImportTests(unittest.TestCase):
             skipped = [event for event in result["events"] if event["event"] == "pdf_skipped"]
             self.assertEqual(len(skipped), 2)
             self.assertTrue(all(event["reason"] == "cache_hit" for event in skipped))
+            self.assertEqual({entry["original_filename"]: entry["status"] for entry in result["files"]},
+                             {first.name: "skipped", duplicate.name: "skipped"})
 
             first.unlink()
             duplicate.unlink()
@@ -253,6 +264,8 @@ class ImportTests(unittest.TestCase):
         self.assertFalse(result["result"]["cache_written"])
         (rejected,) = (event for event in result["events"] if event["event"] == "pdf_rejected")
         self.assertEqual(rejected["file"], invalid.name)
+        entry, = result["files"]
+        self.assertEqual((entry["original_filename"], entry["status"]), (invalid.name, "rejected"))
         self.assertFalse(self.output.exists())
         self.assertFalse(self.cache.exists())
 

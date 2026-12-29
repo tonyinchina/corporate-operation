@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import datetime
 from io import BytesIO
 import json
@@ -9,7 +10,7 @@ from flask import Blueprint, abort, current_app, flash, redirect, render_templat
 from openpyxl import Workbook
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from .import_invoices import InvoiceError, atomic_text_writer
+from .import_invoices import ImportLog, ImportLogError, InvoiceError, atomic_text_writer, write_import_log
 from .invoice_db import (
     INVOICE_TYPES, book_selected_invoices, find_invoice, import_folder, initialize,
     list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked,
@@ -28,7 +29,7 @@ EXPORT_HEADERS = [
 
 SELECTION_CACHE_LOCK = Lock()
 SELECTION_FIELDS = ("invoice_type", "kind", "category")
-FILTER_FIELDS = ("q", "status", "invoice_type", "category", "kind", "seller", "buyer")
+FILTER_FIELDS = ("q", "status", "invoice_type", "issued_month", "category", "kind", "seller", "buyer")
 COUNTERPARTIES = {"expense": ("seller", "销售方"), "sales": ("buyer", "购买方")}
 DEFAULT_PAGE_SIZE = 20
 PAGE_SIZES = (10, DEFAULT_PAGE_SIZE, 50, 100)
@@ -125,12 +126,13 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         party, _ = COUNTERPARTIES[invoice_type]
         return {
             "q": request.args.get("q", "").strip(), "status": status, "invoice_type": invoice_type,
-            **{field: request.args.get(field, "") for field in ("category", "kind", party)},
+            **{field: request.args.get(field, "") for field in ("issued_month", "category", "kind", party)},
         }
 
     def filtered_invoices(invoices, filters):
         invoice_type = filters["invoice_type"]
         status = filters["status"]
+        issued_month = filters["issued_month"]
         query = filters["q"].casefold()
         party, _ = COUNTERPARTIES[invoice_type]
         exact = {field: filters[field] for field in ("invoice_type", "category", "kind", party) if filters[field]}
@@ -139,6 +141,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             invoice for invoice in invoices
             if (status == "all" or invoice["booked"] == (status == "booked"))
             and all(invoice[field] == value for field, value in exact.items())
+            and (not issued_month or invoice["issued"][:7] == issued_month)
             and any(query in invoice[field].casefold() for field in search_fields)
         ]
 
@@ -193,11 +196,26 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
     def dashboard():
         return render_dashboard(edit_uid=request.args.get("edit"))
 
+    @contextmanager
+    def audit_import(operation, **metadata):
+        run_log = ImportLog()
+        try:
+            with write_import_log(operation, run_log, **metadata):
+                yield run_log
+        except ImportLogError as error:
+            current_app.logger.exception("Cannot write invoice import log")
+            if not error.completed:
+                raise
+            flash("导入已完成，但日志未能保存，请检查日志目录权限或查看终端日志。")
+
     @invoices_blueprint.post("/import")
     def scan():
         try:
-            roots = (folder, archive) if folder != archive and folder.exists() else (archive,)
-            added, skipped = import_folder(database, *roots)
+            with audit_import("scan") as run_log:
+                roots = (folder, archive) if folder != archive and folder.exists() else (archive,)
+                added, skipped = import_folder(database, *roots, run_log=run_log, archive=archive)
+        except ImportLogError:
+            return render_dashboard(error="无法写入导入日志，请检查日志目录权限或查看终端日志。"), 500
         except InvoiceError as error:
             current_app.logger.warning("Invoice import rejected: %s", error)
             return render_dashboard(error=str(error)), 422
@@ -266,7 +284,10 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
         if action == "confirm":
             try:
-                added, skipped = confirm_upload(database, archive, folder, draft, entries, choices)
+                with audit_import("archive", batch=str(batch), source="local" if suggested_type else "upload") as run_log:
+                    added, skipped = confirm_upload(database, archive, folder, draft, entries, choices, run_log=run_log)
+            except ImportLogError:
+                error, status = "无法写入导入日志，请检查日志目录权限或查看终端日志。", 500
             except InvoiceError as exc:
                 current_app.logger.warning("Invoice confirmation rejected: %s", exc)
                 error, status = str(exc), 422

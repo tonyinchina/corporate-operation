@@ -13,7 +13,9 @@ from uuid import UUID, uuid4
 import pymupdf
 from werkzeug.datastructures import FileStorage
 
-from .import_invoices import BUYER_COLUMNS, FILENAME, HEADERS, InvoiceError, atomic_text_writer, fingerprint, parse_invoice
+from .import_invoices import (
+    BUYER_COLUMNS, FILENAME, HEADERS, ImportLog, InvoiceError, atomic_text_writer, fingerprint, parse_invoice,
+)
 from .invoice_db import INVOICE_TYPES, connect, insert_invoice, load_history
 
 
@@ -154,8 +156,10 @@ def prepare_upload(root, owner, files, *, suggested_type=None):
                 elif any(fingerprint(rows) != fingerprint(copy["rows"]) for copy in copies[:-1]):
                     for copy in copies:
                         copy["error"] = f"批内发票 {number} 的票面信息冲突"
+                        copy.pop("duplicate", None)
                 else:
                     entry["error"] = "与本批另一文件重复，不会重复入库"
+                    entry["duplicate"] = True
             except ValueError as error:
                 entry["error"] = str(error)
         with atomic_text_writer(draft / "review.json") as stream:
@@ -218,21 +222,29 @@ def load_draft(root, batch: UUID, owner):
     raise InvoiceError("待确认批次不存在或已失效，请重新选择文件")
 
 
-def confirm_upload(database, root, scan_root, draft, entries, choices):
+def confirm_upload(database, root, scan_root, draft, entries, choices, *, run_log: ImportLog):
     pending = {}
-    for entry in entries:
+    files = [run_log.file(entry["name"]) for entry in entries]
+    for entry, result in zip(entries, files):
+        if "rows" in entry:
+            result.invoice_number = entry["rows"][0][2]
+        if "error" in entry:
+            result.mark("skipped" if entry.get("duplicate") else "rejected", entry["error"])
+    for entry, result in zip(entries, files):
         if "error" in entry:
             continue
         index = entry["index"]
         source_rows = entry["rows"]
         number = source_rows[0][2]
         kind, category = choices[index]
+        result.invoice_type = kind if kind in INVOICE_TYPES else None
         try:
             category = validate_classification(kind, category)
         except InvoiceError as error:
+            result.mark("rejected", str(error))
             raise InvoiceError(f"发票 {number}：{error}") from error
         rows = [row[:8] + [category] + row[9:] for row in source_rows]
-        pending[number] = kind, rows, draft / f"{index}.pdf", entry["digest"]
+        pending[number] = kind, rows, draft / f"{index}.pdf", entry["digest"], result
     if not pending:
         raise InvoiceError("本批没有可确认的发票")
 
@@ -244,25 +256,36 @@ def confirm_upload(database, root, scan_root, draft, entries, choices):
         try:
             history, types = load_history(db)
             archived = set(archive_numbers(root)) | set(archive_numbers(scan_root))
-            for number, (kind, rows, _, _) in pending.items():
+            for number, (kind, rows, _, _, result) in pending.items():
                 if number in types:
                     if types[number] != kind:
-                        raise InvoiceError(f"发票 {number} 已归类为{INVOICE_TYPES[types[number]]}，不能重复归类")
+                        reason = f"发票 {number} 已归类为{INVOICE_TYPES[types[number]]}，不能重复归类"
+                        result.mark("rejected", reason)
+                        raise InvoiceError(reason)
                     include_buyer = bool(history[number][0][BUYER_COLUMNS])
                     if fingerprint(rows, include_buyer=include_buyer) != fingerprint(
                         history[number], include_buyer=include_buyer,
                     ):
-                        raise InvoiceError(f"发票 {number} 已存在，但票面信息或发票类别冲突")
+                        reason = f"发票 {number} 已存在，但票面信息或发票类别冲突"
+                        result.mark("rejected", reason)
+                        raise InvoiceError(reason)
                     duplicates += 1
+                    result.mark("skipped", "duplicate_invoice")
                 elif number in archived:
-                    raise InvoiceError(f"发票 {number} 已有归档但尚未入库，请先扫描归档目录")
-            for number, (kind, rows, staged, digest) in pending.items():
+                    reason = f"发票 {number} 已有归档但尚未入库，请先扫描归档目录"
+                    result.mark("rejected", reason)
+                    raise InvoiceError(reason)
+            for number, (kind, rows, staged, digest, result) in pending.items():
                 if number in types:
                     continue
                 destination = root / kind / f"{rows[0][8]}_{number}.pdf"
-                destination.parent.mkdir(exist_ok=True)
-                link(staged, destination)
-                published.append(destination)
+                try:
+                    destination.parent.mkdir(exist_ok=True)
+                    link(staged, destination)
+                except OSError as error:
+                    result.mark("rejected", str(error))
+                    raise
+                published.append((destination, result))
                 insert_invoice(db, rows, kind)
                 db.execute("""
                     INSERT INTO scanned_files (digest, number, category, published, projects)
@@ -272,6 +295,10 @@ def confirm_upload(database, root, scan_root, draft, entries, choices):
             committed = True
         finally:
             if not committed:
-                for path in published:
+                for path, _ in published:
                     path.unlink(missing_ok=True)
+    for path, result in published:
+        result.archive_filename = path.name
+        result.mark("imported")
+    run_log.counts["invoices_added"] = len(published)
     return len(published), duplicates
