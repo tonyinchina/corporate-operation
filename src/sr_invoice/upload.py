@@ -2,7 +2,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from hmac import compare_digest
 import json
-from os import fstat, link
+from os import fstat, getenv, link
 from pathlib import Path
 from shutil import rmtree
 from stat import S_ISDIR, S_ISREG
@@ -16,7 +16,7 @@ from werkzeug.datastructures import FileStorage
 from .import_invoices import (
     BUYER_COLUMNS, FILENAME, HEADERS, ImportLog, InvoiceError, atomic_text_writer, fingerprint, parse_invoice,
 )
-from .invoice_db import INVOICE_TYPES, connect, insert_invoice, load_history
+from .invoice_db import INVOICE_TYPES, connect, initialize, insert_invoice, load_history
 
 
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024
@@ -28,7 +28,23 @@ IMAGE_HEADERS = {
     ".jpeg": b"\xff\xd8\xff",
     ".png": b"\x89PNG\r\n\x1a\n",
 }
-FILE_EXTENSIONS = {".pdf", *IMAGE_HEADERS}
+FILE_EXTENSIONS = (".pdf", *IMAGE_HEADERS)
+
+
+def allowed_import_extensions() -> tuple[str, ...]:
+    configured = getenv("ALLOWED_IMPORTED_FILES")
+    if configured is None:
+        return FILE_EXTENSIONS
+    extensions = tuple(dict.fromkeys(
+        "." + value.strip().lower().removeprefix(".") for value in configured.split(",") if value.strip()
+    ))
+    if not extensions or any(extension not in FILE_EXTENSIONS for extension in extensions):
+        raise InvoiceError("ALLOWED_IMPORTED_FILES 必须指定至少一种受支持的扩展名：pdf、jpg、jpeg、png")
+    return extensions
+
+
+def allowed_import_file(name: str, extensions: tuple[str, ...]) -> bool:
+    return Path(name).suffix.lower() in extensions
 
 
 def pdf_bytes(data, extension):
@@ -80,7 +96,8 @@ def discard_draft(draft):
             raise
 
 
-def prepare_local_import(root: Path, path: Path, invoice_type: str):
+def prepare_local_import(database: Path, root: Path, path: Path, invoice_type: str) -> tuple[UUID | None, int]:
+    extensions = allowed_import_extensions()
     cwd = Path.cwd()
     if path.is_absolute():
         raise InvoiceError("--path 必须是运行目录内的相对路径")
@@ -91,12 +108,12 @@ def prepare_local_import(root: Path, path: Path, invoice_type: str):
     if S_ISDIR(mode):
         paths = sorted(
             item for item in source.iterdir()
-            if item.suffix.lower() in FILE_EXTENSIONS and not item.is_symlink() and item.is_file()
+            if allowed_import_file(item.name, extensions) and not item.is_symlink() and item.is_file()
         )
-    elif S_ISREG(mode) and path.suffix.lower() in FILE_EXTENSIONS:
+    elif S_ISREG(mode) and allowed_import_file(path.name, extensions):
         paths = [source]
     else:
-        raise InvoiceError("--path 必须指向发票目录或 PDF、JPG/JPEG、PNG 文件")
+        raise InvoiceError(f"--path 必须指向目录或允许导入的文件（{', '.join(extensions)}）")
     if not paths or len(paths) > MAX_FILES:
         raise InvoiceError(f"请选择包含 1–{MAX_FILES} 个发票文件的路径")
 
@@ -109,10 +126,14 @@ def prepare_local_import(root: Path, path: Path, invoice_type: str):
             if total > MAX_UPLOAD_SIZE:
                 raise InvoiceError("每批发票文件合计不能超过 100 MiB")
             files.append(FileStorage(stream=stream, filename=item.name if source != item else path.name))
-        return prepare_upload(root, None, files, suggested_type=invoice_type)
+        initialize(database)
+        return prepare_upload(database, root, None, files, extensions, suggested_type=invoice_type)
 
 
-def prepare_upload(root, owner, files, *, suggested_type=None):
+def prepare_upload(
+    database: Path, root: Path, owner: str | None, files: list[FileStorage], extensions: tuple[str, ...],
+    *, suggested_type: str | None = None,
+) -> tuple[UUID | None, int]:
     if not files or len(files) > MAX_FILES:
         raise InvoiceError(f"请选择发票文件，每批最多 {MAX_FILES} 个文件")
     drafts = root / ".pending"
@@ -134,34 +155,42 @@ def prepare_upload(root, owner, files, *, suggested_type=None):
     try:
         entries = []
         by_number = {}
-        for index, file in enumerate(files):
-            name = file.filename or ""
-            extension = Path(name).suffix.lower()
-            entry = {"index": index, "name": name}
-            entries.append(entry)
-            try:
-                if extension not in FILE_EXTENSIONS:
-                    raise InvoiceError("不支持的文件类型")
-                data = file.stream.read(MAX_FILE_SIZE + 1)
-                if len(data) > MAX_FILE_SIZE:
-                    raise InvoiceError("单个文件不能超过 20 MiB")
-                pdf = pdf_bytes(data, extension)
-                rows = parse_invoice(pdf, None, "")
-                number = rows[0][2]
-                entry.update(rows=rows, digest=sha256(pdf).hexdigest())
-                copies = by_number.setdefault(number, [])
-                copies.append(entry)
-                if len(copies) == 1:
-                    (draft / f"{index}.pdf").write_bytes(pdf)
-                elif any(fingerprint(rows) != fingerprint(copy["rows"]) for copy in copies[:-1]):
-                    for copy in copies:
-                        copy["error"] = f"批内发票 {number} 的票面信息冲突"
-                        copy.pop("duplicate", None)
-                else:
-                    entry["error"] = "与本批另一文件重复，不会重复入库"
-                    entry["duplicate"] = True
-            except ValueError as error:
-                entry["error"] = str(error)
+        skipped = 0
+        with connect(database) as db:
+            for index, file in enumerate(files):
+                name = file.filename or ""
+                extension = Path(name).suffix.lower()
+                entry = {"index": index, "name": name}
+                entries.append(entry)
+                try:
+                    if extension not in extensions:
+                        raise InvoiceError(f"不支持的文件类型，允许：{', '.join(extensions)}")
+                    data = file.stream.read(MAX_FILE_SIZE + 1)
+                    if len(data) > MAX_FILE_SIZE:
+                        raise InvoiceError("单个文件不能超过 20 MiB")
+                    pdf = pdf_bytes(data, extension)
+                    rows = parse_invoice(pdf, None, "")
+                    number = rows[0][2]
+                    if db.execute("SELECT 1 FROM invoices WHERE number = ?", (number,)).fetchone():
+                        entry.update(already_imported=number, error="duplicate_invoice", duplicate=True)
+                        skipped += 1
+                        continue
+                    entry.update(rows=rows, digest=sha256(pdf).hexdigest())
+                    copies = by_number.setdefault(number, [])
+                    copies.append(entry)
+                    if len(copies) == 1:
+                        (draft / f"{index}.pdf").write_bytes(pdf)
+                    elif any(fingerprint(rows) != fingerprint(copy["rows"]) for copy in copies[:-1]):
+                        for copy in copies:
+                            copy["error"] = f"批内发票 {number} 的票面信息冲突"
+                            copy.pop("duplicate", None)
+                    else:
+                        entry["error"] = "与本批另一文件重复，不会重复入库"
+                        entry["duplicate"] = True
+                except ValueError as error:
+                    entry["error"] = str(error)
+        if skipped == len(entries):
+            return None, skipped
         with atomic_text_writer(draft / "review.json") as stream:
             json.dump({
                 "owner": sha256(owner.encode()).hexdigest() if owner is not None else None,
@@ -172,7 +201,7 @@ def prepare_upload(root, owner, files, *, suggested_type=None):
     finally:
         if not prepared:
             discard_draft(draft)
-    return batch
+    return batch, skipped
 
 
 def read_draft(draft):
@@ -205,7 +234,7 @@ def list_local_drafts(root):
             continue
         review = read_draft(draft)
         if review and (kind := local_draft_type(review)):
-            batches.append((batch, kind, len(review["entries"])))
+            batches.append((batch, kind, sum("already_imported" not in entry for entry in review["entries"])))
     return batches
 
 
@@ -224,9 +253,13 @@ def load_draft(root, batch: UUID, owner):
 
 def confirm_upload(database, root, scan_root, draft, entries, choices, *, run_log: ImportLog):
     pending = {}
+    duplicates = 0
     files = [run_log.file(entry["name"]) for entry in entries]
     for entry, result in zip(entries, files):
-        if "rows" in entry:
+        if "already_imported" in entry:
+            result.invoice_number = entry["already_imported"]
+            duplicates += 1
+        elif "rows" in entry:
             result.invoice_number = entry["rows"][0][2]
         if "error" in entry:
             result.mark("skipped" if entry.get("duplicate") else "rejected", entry["error"])
@@ -249,7 +282,6 @@ def confirm_upload(database, root, scan_root, draft, entries, choices, *, run_lo
         raise InvoiceError("本批没有可确认的发票")
 
     published = []
-    duplicates = 0
     with connect(database) as db:
         db.execute("BEGIN IMMEDIATE")
         committed = False

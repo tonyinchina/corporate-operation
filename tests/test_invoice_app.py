@@ -14,9 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 from openpyxl import load_workbook
 import pymupdf
 
-from app import create_app, load_env_file
+from app import create_app
 from src.sr_invoice import import_invoices as importer
-from src.sr_invoice.import_invoices import fingerprint
+from src.sr_invoice.import_invoices import fingerprint, load_env_file
 from src.sr_invoice.invoice_db import connect, insert_invoice, list_invoices
 from src.sr_invoice.recommend import recommend_category
 
@@ -38,6 +38,7 @@ class InvoiceAppTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.dict(environ, {"HOST_COMPANY": ""}))
+        environ.pop("ALLOWED_IMPORTED_FILES", None)
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -48,6 +49,8 @@ class InvoiceAppTests(unittest.TestCase):
         self.archive = self.database.parent / "invoices"
         self.logs = root / "logs"
         self.enterContext(patch.object(importer, "LOG_DIR", self.logs))
+        self.enterContext(patch.object(importer, "ROOT", root))
+        self.enterContext(patch.object(importer, "DATABASE", self.database))
         self.selection_cache = root / "cache" / "invoice_selection.json"
         self.app = create_app(self.database, self.folder, "test-password", selection_cache=self.selection_cache)
         self.client = self.app.test_client()
@@ -559,8 +562,9 @@ class InvoiceAppTests(unittest.TestCase):
         invoice, = list_invoices(self.database)
         self.assertEqual(invoice["invoice_type"], "expense")
 
-    def upload(self, csrf, files):
-        return self.client.post("/invoices/upload", data={
+    def upload(self, csrf, files, *, folder=False):
+        url = "/invoices/upload?source=folder" if folder else "/invoices/upload"
+        return self.client.post(url, data={
             "csrf": csrf,
             "files": [(BytesIO(content), name) for name, content in files],
         })
@@ -728,6 +732,30 @@ class InvoiceAppTests(unittest.TestCase):
              ("b-original.PDF", f"服务费_{numbers[1]}.pdf", "sales", "imported")],
         )
 
+    def test_cli_uses_extension_config_and_skips_existing_invoice_in_selected_database(self):
+        source = self.folder / "renamed.PDF"
+        source.write_bytes(self.number.encode())
+        (self.folder / "ignored.PNG").write_bytes(b"not an invoice")
+        (self.folder.parent / ".env").write_text("ALLOWED_IMPORTED_FILES=.PDF\n", encoding="utf-8")
+        with connect(self.database) as db:
+            insert_invoice(db, self.parsed_rows(b"", self.number, "餐费"), "expense")
+        default_db = self.folder.parent / "unused.sqlite3"
+        with (
+            chdir(self.folder),
+            patch.object(importer, "ARCHIVE_ROOT", self.archive),
+            patch.object(importer, "DATABASE", default_db),
+            patch("sys.argv", ["import_invoices.py", "--path", ".", "--type", "sales", "--db", str(self.database)]),
+            patch("src.sr_invoice.upload.parse_invoice", return_value=self.parsed_rows(b"", self.number, "")) as parse,
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            self.assertEqual(importer.main(), 0)
+        parse.assert_called_once_with(self.number.encode(), None, "")
+        self.assertIn("跳过 1 个发票号码已入库的文件", stdout.getvalue())
+        self.assertNotIn("已暂存", stdout.getvalue())
+        self.assertFalse(default_db.exists())
+        self.assertEqual(list((self.archive / ".pending").iterdir()), [])
+        self.assertEqual(self.import_logs(), [])
+
     def test_cli_import_rejects_missing_flag_and_paths_outside_working_directory(self):
         outside = self.folder.parent / "outside.pdf"
         outside.write_bytes(b"invoice")
@@ -828,20 +856,17 @@ class InvoiceAppTests(unittest.TestCase):
             self.assertIn("购买方名称：测试购买方", page)
             self.assertEqual(list_invoices(self.database), [])
             self.assertEqual(list((self.archive / "sales").iterdir()), [])
+            duplicate_review = self.upload(csrf, [("改名.png", png)]).location
+            conflict_review = self.upload(csrf, [("改名.png", png)]).location
             self.assertEqual(self.confirm(csrf, response.location, (0, "sales", "办公用品")).status_code, 303)
             archive, = (self.archive / "sales").glob("*.pdf")
             original = archive.read_bytes()
             self.assertEqual(archive.name, f"办公用品_{self.number}.pdf")
-            with pymupdf.open(stream=original, filetype="pdf") as document:
-                document[0].insert_text((10, 10), "copy")
-                different_pdf = document.tobytes()
-            review = self.upload(csrf, [("改名.pdf", different_pdf)]).location
-            duplicate = self.confirm(csrf, review, (0, "sales", "办公用品"))
+            duplicate = self.confirm(csrf, duplicate_review, (0, "sales", "办公用品"))
             self.assertEqual(duplicate.status_code, 303)
             self.assertIn("跳过 1 张已入库发票", self.client.get(duplicate.location).get_data(as_text=True))
-            review = self.upload(csrf, [("改名.pdf", different_pdf)]).location
             with self.assertLogs("app", level="WARNING"):
-                cross_type = self.confirm(csrf, review, (0, "expense", "办公用品"))
+                cross_type = self.confirm(csrf, conflict_review, (0, "expense", "办公用品"))
             self.assertEqual(cross_type.status_code, 422)
             self.assertIn("不能重复归类", cross_type.get_data(as_text=True))
 
@@ -865,6 +890,55 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(conflict["files"][0]["status"], "rejected")
         self.assertEqual((scan["operation"], scan["files"][0]["archive_filename"], scan["files"][0]["status"]),
                          ("scan", archive.name, "skipped"))
+
+    def test_folder_analysis_uses_configured_formats_and_omits_existing_invoices_from_review(self):
+        with patch.dict(environ, {"ALLOWED_IMPORTED_FILES": " PDF, .PnG, pdf "}):
+            app = create_app(self.database, self.folder, "test-password", selection_cache=self.selection_cache)
+        self.client = app.test_client()
+        csrf = self.login()
+        dashboard = self.client.get("/invoices").get_data(as_text=True)
+        self.assertIn('accept=".pdf,.png"', dashboard)
+        self.assertIn('action="/invoices/upload?source=folder"', dashboard)
+        with connect(self.database) as db:
+            insert_invoice(db, self.parsed_rows(b"", self.number, "餐费"), "sales")
+        other = "00000000000000000002"
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 4, 4), False)
+        pixmap.clear_with(255)
+        png = pixmap.tobytes("png")
+
+        def recognize(pdf, _, category):
+            number = self.number if pdf.startswith(b"%PDF") else pdf.decode()
+            return self.parsed_rows(pdf, number, category)
+
+        with patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize) as parse:
+            response = self.upload(csrf, [
+                ("folder/renamed.PNG", png),
+                ("folder/nested/new.PdF", other.encode()),
+                ("folder/disabled.JPEG", b"not an invoice"),
+                ("folder/.DS_Store", b"ignored"),
+            ], folder=True)
+            self.assertEqual(parse.call_count, 2)
+        page = self.client.get(response.location).get_data(as_text=True)
+        self.assertIn("已跳过 1 个发票号码已入库的文件", page)
+        self.assertIn("folder/nested/new.PdF", page)
+        for hidden in ("renamed.PNG", "disabled.JPEG", ".DS_Store", 'name="type_0"'):
+            self.assertNotIn(hidden, page)
+        self.assertEqual(self.confirm(csrf, response.location, (1, "expense", "餐费")).status_code, 303)
+        log, = self.import_logs()
+        self.assertEqual([(entry["invoice_number"], entry["status"], entry["reason"]) for entry in log["files"]],
+                         [(self.number, "skipped", "duplicate_invoice"), (other, "imported", None)])
+
+        with patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize):
+            duplicate = self.upload(csrf, [("renamed.PDF", self.number.encode())])
+        self.assertEqual(duplicate.location, "/invoices")
+        self.assertIn("没有需要确认的发票", self.client.get("/invoices").get_data(as_text=True))
+        self.assertEqual(list((self.archive / ".pending").iterdir()), [])
+        self.assertEqual(len(self.import_logs()), 1)
+
+        with patch("src.sr_invoice.upload.parse_invoice") as parse:
+            disabled = self.upload(csrf, [("disabled.JPEG", b"not an invoice")])
+        parse.assert_not_called()
+        self.assertIn("不支持的文件类型", self.client.get(disabled.location).get_data(as_text=True))
 
     def test_upload_does_not_overwrite_existing_archive_or_partially_import_batch(self):
         csrf = self.login()

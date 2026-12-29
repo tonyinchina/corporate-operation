@@ -8,27 +8,12 @@ from secrets import token_urlsafe
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 from waitress import serve
 
-from src.sr_invoice.import_invoices import ARCHIVE_ROOT, INVOICE_ROOT, ROOT
+from src.sr_invoice.import_invoices import ARCHIVE_ROOT, DATABASE, INVOICE_ROOT, ROOT, InvoiceError, load_env_file
 from src.sr_invoice.upload import MAX_FILES, MAX_UPLOAD_SIZE
 from src.sr_invoice.views import create_blueprint
 
 
 ADMIN_USERNAME = "admin"
-
-
-def load_env_file(path: Path) -> None:
-    """Load KEY=VALUE lines into os.environ without overriding existing variables."""
-    if not path.is_file():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.removeprefix("export ").split("=", 1)
-        key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        os.environ.setdefault(key, value)
 
 
 def create_app(
@@ -105,7 +90,7 @@ def create_app(
 def main():
     parser = argparse.ArgumentParser(description="在本机运行公司运营管理系统")
     parser.add_argument("--invoice-dir", type=Path, default=INVOICE_ROOT, help="包含 expense/ 和 sales/ 的发票根目录")
-    parser.add_argument("--db", type=Path, default=ROOT / "data/invoices.sqlite3")
+    parser.add_argument("--db", type=Path, default=DATABASE)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     load_env_file(ROOT / ".env")
@@ -114,7 +99,10 @@ def main():
         password = getpass("请设置本次启动的 admin 密码：")
     if not password.strip():
         parser.error("管理员密码不能为空")
-    app = create_app(args.db.resolve(), args.invoice_dir.resolve(), password, archive=ARCHIVE_ROOT)
+    try:
+        app = create_app(args.db.resolve(), args.invoice_dir.resolve(), password, archive=ARCHIVE_ROOT)
+    except InvoiceError as error:
+        parser.error(str(error))
     serve(app, host="127.0.0.1", port=args.port, max_request_body_size=MAX_UPLOAD_SIZE)
 
 

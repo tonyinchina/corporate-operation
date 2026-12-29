@@ -24,6 +24,7 @@ import pymupdf
 ROOT = Path(__file__).resolve().parents[2]
 INVOICE_ROOT = ROOT / "invoice"
 ARCHIVE_ROOT = ROOT / "data/invoices"
+DATABASE = ROOT / "data/invoices.sqlite3"
 TEMPLATE = ROOT / "template/26-12-27_20-17_翀讯科技未入账进项发票汇总表.csv"
 OUTPUT = ROOT / "output/26-12-27_翀讯科技未入账进项发票汇总表.csv"
 LOG_DIR = ROOT / "logs"
@@ -760,10 +761,26 @@ def import_locked(expense, template, output, cache_path, *, run_log: ImportLog):
     return counts["invoices_added"], counts["rows_added"], counts["files_skipped"], counts["pdfs_parsed"]
 
 
+def load_env_file(path: Path) -> None:
+    """Load KEY=VALUE lines into os.environ without overriding existing variables."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
 def main():
     parser = argparse.ArgumentParser(description="暂存数电发票供网页确认，或按原有流程更新 CSV")
     parser.add_argument("--path", type=Path, help="相对于运行目录的原始发票文件或目录")
     parser.add_argument("--type", choices=("expense", "sales"), help="默认发票类型：expense 进项，sales 销项")
+    parser.add_argument("--db", type=Path, help="--path 模式使用的 SQLite 数据库")
     legacy = parser.add_argument_group("原有 CSV 导入选项")
     legacy.add_argument("--expense", type=Path)
     legacy.add_argument("--template", type=Path)
@@ -773,16 +790,24 @@ def main():
     args = parser.parse_args()
     if (args.path is None) != (args.type is None):
         parser.error("--path 和 --type 必须一起指定")
+    if args.db is not None and args.path is None:
+        parser.error("--db 只能与 --path 和 --type 一起使用")
     if args.path is not None:
         if any((args.expense, args.template, args.output, args.cache, args.debug)):
             parser.error("--path 和 --type 不能与 CSV 导入选项同时使用")
         from .upload import prepare_local_import
 
         try:
-            batch = prepare_local_import(ARCHIVE_ROOT, args.path, args.type)
-        except (ValueError, OSError) as error:
+            load_env_file(ROOT / ".env")
+            batch, skipped = prepare_local_import(args.db or DATABASE, ARCHIVE_ROOT, args.path, args.type)
+        except (ValueError, OSError, sqlite3.Error) as error:
             print(f"暂存失败：{error}", file=sys.stderr)
             return 1
+        if skipped:
+            print(f"分析完成：跳过 {skipped} 个发票号码已入库的文件。")
+        if batch is None:
+            print("没有需要确认的发票。")
+            return 0
         print(f"批次 {batch} 已暂存。请登录网页，在「发票台账 → 待确认导入」逐张审核类型和推荐的发票类别。")
         print("确认后，归档副本将命名为「发票类别_发票号码.pdf」并加入发票列表；原文件不变。")
         return 0

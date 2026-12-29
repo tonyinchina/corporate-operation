@@ -18,7 +18,8 @@ from .invoice_db import (
 )
 from .recommend import load_category_history, recommend_category
 from .upload import (
-    confirm_upload, discard_draft, list_local_drafts, load_draft, prepare_upload, validate_category,
+    allowed_import_extensions, allowed_import_file, confirm_upload, discard_draft,
+    list_local_drafts, load_draft, prepare_upload, validate_category,
 )
 
 
@@ -93,6 +94,7 @@ def load_invoice_selections(database: Path, cache: Path, new_category: str | Non
 
 
 def create_blueprint(database: Path, folder: Path, archive: Path, selection_cache: Path) -> Blueprint:
+    import_extensions = allowed_import_extensions()
     invoices_blueprint = Blueprint(
         "invoices", __name__, template_folder="templates",
         static_folder="static", static_url_path="/invoices/static",
@@ -186,7 +188,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             filter_options=filter_options, party=party, party_label=party_label,
             invoice_type=invoice_type, invoice_types=INVOICE_TYPES, error=error,
             local_batches=list_local_drafts(archive), edit_uid=edit_uid, edit_values=edit_values,
-            options=options, proposed_category=proposed_category,
+            options=options, proposed_category=proposed_category, import_extensions=import_extensions,
         )
 
     def back_to_dashboard(anchor=None):
@@ -232,13 +234,21 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
     @invoices_blueprint.post("/invoices/upload")
     def upload():
         try:
-            batch = prepare_upload(archive, session["csrf"], request.files.getlist("files"))
+            files = request.files.getlist("files")
+            if request.args.get("source") == "folder":
+                files = [file for file in files if allowed_import_file(file.filename or "", import_extensions)]
+                if not files:
+                    raise InvoiceError(f"文件夹中没有可导入的文件（{', '.join(import_extensions)}）。")
+            batch, skipped = prepare_upload(database, archive, session["csrf"], files, import_extensions)
         except InvoiceError as error:
             current_app.logger.warning("Invoice preparation rejected: %s", error)
             return render_dashboard(error=str(error)), 422
         except OSError:
             current_app.logger.exception("Cannot prepare invoice review")
             return render_dashboard(error="无法暂存上传的发票，请检查数据目录权限或查看终端日志。"), 500
+        if batch is None:
+            flash(f"分析完成：跳过 {skipped} 个发票号码已入库的文件，没有需要确认的发票。")
+            return back_to_dashboard()
         return redirect(url_for(".review", batch=batch), code=303)
 
     @invoices_blueprint.route("/invoices/upload/<uuid:batch>", methods=["GET", "POST"])

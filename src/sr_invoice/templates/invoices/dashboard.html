@@ -58,13 +58,13 @@
     {% endif %}
     <section class="card upload-card" aria-labelledby="upload-heading">
       <h2 id="upload-heading">上传本地发票</h2>
-      <p class="muted" id="upload-help">支持单张、多张或整个文件夹（含子目录），可上传单页数电发票 PDF、JPG 和 PNG。识别后逐张分类，确认才入库。每批最多 200 个文件，单个文件不超过 20 MiB。</p>
+      <p class="muted" id="upload-help">支持单张、多张或整个文件夹（含子目录）。当前允许的扩展名：{{ import_extensions | join('、') }}。识别后逐张分类，确认才入库。每批最多 200 个文件，单个文件不超过 20 MiB。</p>
       <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload') }}">
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
-        <label>选择单张或多张发票<input type="file" name="files" accept=".pdf,.jpg,.jpeg,.png" multiple required aria-describedby="upload-help"></label>
+        <label>选择单张或多张发票<input type="file" name="files" accept="{{ import_extensions | join(',') }}" multiple required aria-describedby="upload-help"></label>
         <button type="submit" class="primary">识别文件</button>
       </form>
-      <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload') }}">
+      <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload', source='folder') }}">
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
         <label>选择文件夹<input type="file" name="files" webkitdirectory multiple required aria-describedby="upload-help"></label>
         <button type="submit" class="secondary">识别文件夹</button>
