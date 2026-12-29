@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}公司运营管理系统{% endblock %}</title>
+  <title>{% block title %}企业运营管理系统{% endblock %}</title>
   <link rel="icon" href="{{ url_for('static', filename='brand-icon.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   {% block styles %}{% endblock %}
@@ -13,7 +13,7 @@
     <div class="shell topbar-inner">
       <a class="brand" href="{{ url_for('portal') }}">
         <img src="{{ url_for('static', filename='brand-icon.svg') }}" width="28" height="28" alt="">
-        <span>公司运营管理系统</span>
+        <span>企业运营管理系统</span>
       </a>
       {% if session.get('admin') %}
       <form method="post" action="{{ url_for('logout') }}" class="account">
@@ -25,6 +25,6 @@
     </div>
   </header>
   {% block content %}{% endblock %}
-  <footer><div class="shell">公司运营管理系统 · 数据保留在本机</div></footer>
+  <footer><div class="shell">企业运营管理系统 · 数据保留在本机</div></footer>
 </body>
 </html>

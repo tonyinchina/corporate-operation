@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}发票台账 · 公司运营管理系统{% endblock %}
+{% block title %}发票台账 · 企业运营管理系统{% endblock %}
 {% block styles %}
 <link rel="stylesheet" href="{{ url_for('invoices.static', filename='invoice.css') }}">
 <script src="{{ url_for('invoices.static', filename='dashboard.js') }}" defer></script>
@@ -67,7 +67,7 @@
       <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload', source='folder') }}">
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
         <label>选择文件夹<input type="file" name="files" webkitdirectory multiple required aria-describedby="upload-help"></label>
-        <button type="submit" class="secondary">识别文件夹</button>
+        <button type="submit" class="primary folder-recognition">识别文件夹</button>
       </form>
     </section>
     <dl class="stats" aria-label="发票统计">
@@ -138,7 +138,10 @@
         <form id="invoice-booking-form" class="booking-actions" method="post" action="{{ url_for('.book_invoices', **row_url_args) }}">
           <input type="hidden" name="csrf" value="{{ session.csrf }}">
           <button type="button" class="secondary" id="select-page" hidden>全选</button>
-          <button type="submit" class="secondary">标记已入账</button>
+          <div class="booking-status-actions">
+            <button type="submit" class="secondary" name="status" value="booked">标记为已入账</button>
+            <button type="submit" class="secondary" name="status" value="pending">标记为待入账</button>
+          </div>
           <a class="secondary button-link" href="{{ url_for('.export', **filter_url_args) }}">导出 Excel</a>
         </form>
         {% endif %}
@@ -201,12 +204,6 @@
               </form>
               {% else %}
               <div class="invoice-actions">
-                {% if invoice.booked %}
-                <form method="post" action="{{ url_for('.change_status', uid=invoice.uid, **row_url_args) }}">
-                  <input type="hidden" name="csrf" value="{{ session.csrf }}">
-                  <button class="secondary" type="submit" name="status" value="pending">改为待入账</button>
-                </form>
-                {% endif %}
                 <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, _anchor=row_anchor, **row_url_args) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
               </div>
               {% endif %}

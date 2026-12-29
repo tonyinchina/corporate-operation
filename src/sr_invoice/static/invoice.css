@@ -9,6 +9,14 @@
 .upload-card .muted { margin-top: 8px; }
 .upload-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; margin-top: 16px; }
 .upload-form label { display: grid; min-width: 0; gap: 8px; font-size: 14px; }
+.upload-form > .primary { min-inline-size: 8em; }
+.primary.folder-recognition {
+  color: var(--muted);
+  background: var(--pearl);
+  border: 1px solid var(--hairline);
+  padding: 10px 21px;
+}
+.primary.folder-recognition:hover { background: var(--parchment); }
 .review-card { margin-block: 16px; }
 .review-card h2 { font-size: 20px; overflow-wrap: anywhere; }
 .review-card .upload-form { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
@@ -38,6 +46,7 @@
 .filter-search { max-width: 100%; }
 .filter-search input { width: 248px; max-width: 100%; border-radius: 9999px; }
 .booking-actions button:disabled { opacity: .55; cursor: not-allowed; }
+.booking-status-actions { display: flex; gap: 8px; }
 .page-size { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .pagination { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
 .table-wrap { overflow-x: auto; }

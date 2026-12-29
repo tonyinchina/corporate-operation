@@ -51,11 +51,12 @@ const bookingForm = document.getElementById('invoice-booking-form');
 if (bookingForm) {
   const checkboxes = Array.from(bookingForm.elements).filter(input => input.name === 'invoice_uid');
   const selectPage = document.getElementById('select-page');
-  const submitBooking = bookingForm.querySelector('button[type="submit"]');
+  const submitButtons = bookingForm.querySelectorAll('button[type="submit"]');
 
   function updateSelection() {
     selectPage.textContent = checkboxes.every(checkbox => checkbox.checked) ? '取消全选' : '全选';
-    submitBooking.disabled = !checkboxes.some(checkbox => checkbox.checked);
+    const hasSelection = checkboxes.some(checkbox => checkbox.checked);
+    submitButtons.forEach(button => { button.disabled = !hasSelection; });
   }
 
   selectPage.addEventListener('click', () => {

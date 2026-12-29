@@ -88,7 +88,7 @@ def create_app(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="在本机运行公司运营管理系统")
+    parser = argparse.ArgumentParser(description="在本机运行企业运营管理系统")
     parser.add_argument("--invoice-dir", type=Path, default=INVOICE_ROOT, help="包含 expense/ 和 sales/ 的发票根目录")
     parser.add_argument("--db", type=Path, default=DATABASE)
     parser.add_argument("--port", type=int, default=8000)

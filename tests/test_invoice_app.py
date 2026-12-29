@@ -103,7 +103,9 @@ class InvoiceAppTests(unittest.TestCase):
     def test_branded_login_opens_portal_with_invoice_management_first(self):
         response = self.client.get("/login")
         page = response.get_data(as_text=True)
-        self.assertIn("公司运营管理系统", page)
+        self.assertIn("<title>管理员登录 · 企业运营管理系统</title>", page)
+        self.assertIn("<span>企业运营管理系统</span>", page)
+        self.assertIn("企业运营管理系统 · 数据保留在本机", page)
         self.assertIn('lang="en">CORPORATE OPERATION MANAGEMENT SYSTEM', page)
         self.assertIn("img-src 'self'", response.headers["Content-Security-Policy"])
         for filename in ("brand-logo.svg", "brand-icon.svg"):
@@ -117,6 +119,7 @@ class InvoiceAppTests(unittest.TestCase):
         portal_response = self.client.get("/")
         self.assertNotIn("script-src", portal_response.headers["Content-Security-Policy"])
         portal = portal_response.get_data(as_text=True)
+        self.assertIn("<title>管理中台 · 企业运营管理系统</title>", portal)
         self.assertIn("<h1>管理中台</h1>", portal)
         invoice_link = re.findall(r'class="module-link" href="([^"]+)"', portal)[0]
         self.assertEqual(invoice_link, "/invoices")
@@ -125,9 +128,11 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(ledger_response.status_code, 200)
         self.assertIn("script-src 'self'", ledger_response.headers["Content-Security-Policy"])
         ledger = ledger_response.get_data(as_text=True)
+        self.assertIn("<title>发票台账 · 企业运营管理系统</title>", ledger)
         self.assertIn("<h1>发票台账</h1>", ledger)
         self.assertIn('<a href="/">返回管理中台</a>', ledger)
         self.assertIn("/invoices/static/invoice.css", ledger)
+        self.assertRegex(ledger, r'<button type="submit" class="primary [^"]+">识别文件夹</button>')
         with self.client.get("/invoices/static/invoice.css") as stylesheet:
             self.assertEqual(stylesheet.status_code, 200)
         with self.client.get("/invoices/static/dashboard.js") as script:
@@ -153,7 +158,7 @@ class InvoiceAppTests(unittest.TestCase):
         csrf = self.login()
         booked = self.client.get("/invoices?status=booked&q=测试销售方").get_data(as_text=True)
         self.assertIn(self.number, booked)
-        self.assertIn("改为待入账", booked)
+        self.assertIn("标记为待入账", booked)
         self.assertNotIn(self.number, self.client.get("/invoices?status=pending").get_data(as_text=True))
         invoice, = list_invoices(self.database)
         self.assertEqual(len(invoice["details"]), 2)
@@ -339,15 +344,15 @@ class InvoiceAppTests(unittest.TestCase):
         toolbar = re.search(r'<form id="invoice-booking-form"[^>]*action="([^"]+)"[^>]*>(.*?)</form>', html, re.S)
         url = unescape(toolbar[1])
         self.assertIn("全选", toolbar[2])
-        self.assertIn("标记已入账", toolbar[2])
+        self.assertRegex(toolbar[2], r'value="booked">标记为已入账</button>\s*<button[^>]+value="pending">标记为待入账</button>')
         self.assertIn("导出 Excel", toolbar[2])
-        self.assertEqual(html.count("标记已入账"), 1)
+        self.assertEqual(html.count("标记为已入账"), 1)
         self.assertEqual(
             re.findall(r'type="checkbox" name="invoice_uid" value="([^"]+)" form="invoice-booking-form"', html),
             [uids[number] for number in (4, 3, 2, 1)],
         )
 
-        response = self.client.post(url, data={"csrf": csrf, "invoice_uid": [uids[4], uids[2]]})
+        response = self.client.post(url, data={"csrf": csrf, "status": "booked", "invoice_uid": [uids[4], uids[2]]})
         self.assertEqual(response.status_code, 303)
         self.assertEqual(urlsplit(response.location).fragment, "invoice-list")
         self.assertEqual(parse_qs(urlsplit(response.location).query), {
@@ -358,20 +363,48 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertIn("已将 1 张发票标记为已入账", single.get_data(as_text=True))
         self.assertEqual({int(i["number"]) for i in list_invoices(self.database) if i["booked"]}, {1, 2, 4})
 
+    def test_batch_restore_pending_skips_pending_and_leaves_unselected_invoices_booked(self):
+        csrf = self.login()
+        with connect(self.database) as db:
+            for number in range(1, 6):
+                insert_invoice(db, self.parsed_rows(b"", f"{number:020d}", "餐费"), "sales")
+            db.execute("UPDATE invoices SET booked = 1 WHERE number != ?", (f"{5:020d}",))
+        uids = {int(invoice["number"]): invoice["uid"] for invoice in list_invoices(self.database)}
+        url = "/invoices/book?invoice_type=sales"
+        page = self.client.get("/invoices?invoice_type=sales").get_data(as_text=True)
+        self.assertEqual(page.count("标记为待入账"), 1)
+
+        for selected, message in (
+            ([uids[1]], "已将 1 张发票标记为待入账"),
+            ([uids[2], uids[3], uids[5]], "已将 2 张发票标记为待入账"),
+            ([uids[5]], "选中的发票均为待入账，无需修改"),
+        ):
+            response = self.client.post(
+                url, data={"csrf": csrf, "status": "pending", "invoice_uid": selected}, follow_redirects=True,
+            )
+            self.assertIn(message, response.get_data(as_text=True))
+            self.assertEqual(response.history[0].location, "/invoices?invoice_type=sales#invoice-list")
+        self.assertEqual({int(i["number"]) for i in list_invoices(self.database) if i["booked"]}, {4})
+
     def test_batch_booking_rejects_empty_or_out_of_page_selection_without_changes(self):
         csrf = self.login()
         with connect(self.database) as db:
             for direction, number in (("expense", self.number), ("sales", f"{2:020d}")):
                 insert_invoice(db, self.parsed_rows(b"", number, "餐费"), direction)
+            db.execute("UPDATE invoices SET booked = 1 WHERE invoice_type = 'sales'")
         url = "/invoices/book?invoice_type=expense"
         self.assertEqual(self.client.post(url, data={"invoice_uid": self.uid()}).status_code, 400)
-        for selected, message in (
-            ([], "请至少选择一张发票"),
-            ([self.uid(), self.uid(f"{2:020d}")], "选中的发票不在当前页"),
-        ):
-            response = self.client.post(url, data={"csrf": csrf, "invoice_uid": selected}, follow_redirects=True)
-            self.assertIn(message, response.get_data(as_text=True))
-            self.assertFalse(any(invoice["booked"] for invoice in list_invoices(self.database)))
+        before = {invoice["uid"]: invoice["booked"] for invoice in list_invoices(self.database)}
+        for status in ("booked", "pending"):
+            for selected, message in (
+                ([], "请至少选择一张发票"),
+                (list(before), "选中的发票不在当前页"),
+            ):
+                response = self.client.post(
+                    url, data={"csrf": csrf, "status": status, "invoice_uid": selected}, follow_redirects=True,
+                )
+                self.assertIn(message, response.get_data(as_text=True))
+                self.assertEqual({i["uid"]: i["booked"] for i in list_invoices(self.database)}, before)
 
     def test_same_invoice_in_both_categories_is_rejected_even_with_matching_hash(self):
         self.add_invoice()

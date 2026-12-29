@@ -13,8 +13,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from .import_invoices import BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceError, atomic_text_writer, write_import_log
 from .invoice_db import (
-    INVOICE_TYPES, book_selected_invoices, find_invoice, import_folder, initialize,
-    list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked,
+    INVOICE_TYPES, find_invoice, import_folder, initialize,
+    list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked, set_selected_booked,
 )
 from .recommend import load_category_history, recommend_category
 from .upload import (
@@ -346,6 +346,9 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
     @invoices_blueprint.post("/invoices/book")
     def book_invoices():
+        status = request.form.get("status", "booked")
+        if status not in {"booked", "pending"}:
+            abort(400, description="发票状态无效。")
         filters = filter_args()
         page, page_size = pagination_args()
         uids = set(request.form.getlist("invoice_uid"))
@@ -358,8 +361,13 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         if not uids <= page_uids:
             flash("选中的发票不在当前页，列表可能已更新，请重新选择。", "booking")
             return back_to_dashboard("invoice-list")
-        count = book_selected_invoices(database, uids)
-        flash(f"已将 {count} 张发票标记为已入账。" if count else "选中的发票均已入账，无需修改。", "booking")
+        booked = status == "booked"
+        count = set_selected_booked(database, uids, booked)
+        if booked:
+            message = f"已将 {count} 张发票标记为已入账。" if count else "选中的发票均已入账，无需修改。"
+        else:
+            message = f"已将 {count} 张发票标记为待入账。" if count else "选中的发票均为待入账，无需修改。"
+        flash(message, "booking")
         return back_to_dashboard("invoice-list")
 
     @invoices_blueprint.post("/invoices/<uid>/status")

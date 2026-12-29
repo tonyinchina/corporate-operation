@@ -220,11 +220,11 @@ def set_booked(database, uid, booked):
         return db.execute("UPDATE invoices SET booked = ? WHERE uid = ?", (booked, uid)).rowcount == 1
 
 
-def book_selected_invoices(database: Path, uids: set[str]) -> int:
+def set_selected_booked(database: Path, uids: set[str], booked: bool) -> int:
     with connect(database) as db:
         return db.executemany(
-            "UPDATE invoices SET booked = 1 WHERE uid = ? AND booked = 0",
-            ((uid,) for uid in uids),
+            "UPDATE invoices SET booked = ? WHERE uid = ? AND booked != ?",
+            ((booked, uid, booked) for uid in uids),
         ).rowcount
 
 
