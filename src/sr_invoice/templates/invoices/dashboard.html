@@ -161,7 +161,7 @@
           <tr id="invoice-{{ invoice.uid }}">
             <td><input type="checkbox" name="invoice_uid" value="{{ invoice.uid }}" form="invoice-booking-form" aria-label="选择发票 {{ invoice.number }}"></td>
             <th scope="row">
-              <a class="invoice-number" href="{{ url_for('.original', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
+              <a class="invoice-number" href="{{ url_for('.original_view', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
               <details>
                 <summary>明细</summary>
                 <ul>

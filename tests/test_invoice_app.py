@@ -466,7 +466,11 @@ class InvoiceAppTests(unittest.TestCase):
 
         page = self.client.get("/invoices?invoice_type=sales").get_data(as_text=True)
         self.assertNotIn("内部编码", page)
-        self.assertIn(f'href="/invoices/{sales_uid}/file"', page)
+        self.assertIn(f'href="/invoices/{sales_uid}/view"', page)
+        viewer = self.client.get(f"/invoices/{sales_uid}/view").get_data(as_text=True)
+        self.assertIn(f"<title>{sales_number}</title>", viewer)
+        self.assertIn(f'src="/invoices/{sales_uid}/file"', viewer)
+        self.assertEqual(self.client.get("/invoices/UNKNOWN/view").status_code, 404)
         self.assertIn("<th scope=\"col\">发票种类</th>", page)
         self.assertIn("<td>数电票</td>", page)
         with self.client.get(f"/invoices/{sales_uid}/file") as original:

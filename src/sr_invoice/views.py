@@ -437,6 +437,13 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             ), code=303)
         return back_to_dashboard(anchor=f"invoice-{uid}")
 
+    @invoices_blueprint.get("/invoices/<uid>/view")
+    def original_view(uid):
+        invoice = find_invoice(database, uid)
+        if invoice is None:
+            abort(404, description="找不到该发票。")
+        return render_template("invoices/original.html", number=invoice[0], uid=uid)
+
     @invoices_blueprint.get("/invoices/<uid>/file")
     def original(uid):
         invoice = find_invoice(database, uid)
