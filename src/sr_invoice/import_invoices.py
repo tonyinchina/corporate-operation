@@ -1,6 +1,6 @@
 import argparse
 import csv
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -43,6 +43,7 @@ ZERO_RATE_LABELS = {"免税", "不征税"}
 PROJECT = re.compile(r"\*[^*]+\*.+")
 ZERO = Decimal(0)
 CACHE_VERSION = 2
+OCR_RATES = {"1", "3", "5", "6", "9", "10", "11", "13", "16", "17"}
 CREDIT_ALPHABET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 CREDIT_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
 
@@ -116,25 +117,89 @@ def native_cells(page):
     return cells
 
 
-def read_cells(data):
+@contextmanager
+def open_page(data):
     if not data.startswith(b"%PDF-"):
         raise InvoiceError("文件不是有效的 PDF")
     try:
         with pymupdf.open(stream=data, filetype="pdf") as document:
             if document.needs_pass or len(document) != 1:
                 raise InvoiceError("只支持未加密的单页数电发票")
-            page = document[0]
-            cells = native_cells(page)
-            if any(cell.compact == "项目名称" for cell in cells):
-                return cells, False
-            if sys.platform != "darwin":
-                raise InvoiceError("此 PDF 需要扫描件 OCR，当前仅支持 macOS")
-            width, height = page.rect.width, page.rect.height
-            scale = min(3.25, 4500 / max(width, height))
-            png = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("png")
+            yield document[0]
     except pymupdf.FileDataError as error:
         raise InvoiceError(f"PDF 损坏：{error}") from error
-    return recognize_text(png), True
+
+
+def ocr_scale(page, limit=3.25):
+    return min(limit, 4500 / max(page.rect.width, page.rect.height))
+
+
+def read_cells(data):
+    with open_page(data) as page:
+        cells = native_cells(page)
+        if any(cell.compact == "项目名称" for cell in cells):
+            return cells, False
+        if sys.platform != "darwin":
+            raise InvoiceError("此 PDF 需要扫描件 OCR，当前仅支持 macOS")
+        scale = ocr_scale(page)
+        png = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("png")
+    return ocr_cells(recognize_text(png)), True
+
+
+def ocr_cells(cells):
+    """Repair OCR misreadings of fixed invoice labels so the layout parser can locate them."""
+    repaired = []
+    for cell in cells:
+        text = re.sub(r"^\s*[名各]\s*称(?=\s*[:：])", "名称", cell.text)
+        text = re.sub(r"[钠納]税人识别号", "纳税人识别号", text)
+        compact = Cell(text, 0, 0, 0).compact
+        rate = re.fullmatch(r"(金额)?税.?/征收.", compact)
+        if rate and rate.group(1):
+            # "金额 税率/征收率" can be recognized as one cell; split it at the space.
+            split = cell.x + (cell.right - cell.x) * 3 / 9
+            repaired += [Cell("金额", cell.x, cell.y, split - 0.005), Cell("税率/征收率", split, cell.y, cell.right)]
+            continue
+        if rate:
+            text = "税率/征收率"
+        repaired.append(Cell(text, cell.x, cell.y, cell.right))
+    return repaired
+
+
+def detail_screenshot_passes(data, first):
+    """Yield independent OCR passes of a tax-portal "发票详情" screenshot."""
+    yield first
+    with open_page(data) as page:
+        renders = []
+        for limit in (1.5, 2, 3.25):
+            scale = ocr_scale(page, limit)
+            for colorspace in (pymupdf.csGRAY, pymupdf.csRGB):
+                if (limit, colorspace) != (3.25, pymupdf.csRGB):  # identical to the first pass
+                    renders.append(page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=colorspace,
+                                                   alpha=False).tobytes("png"))
+        table = pymupdf.Rect(0, page.rect.height * 0.3, page.rect.width, page.rect.height * 0.75)
+        tables = []
+        for limit in (2, 3):
+            scale = ocr_scale(page, limit)
+            tables.append(page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY,
+                                          alpha=False, clip=table).tobytes("png"))
+    passes = [ocr_cells(recognize_text(png)) for png in renders]
+    yield from passes
+    for png, header in zip(tables, (first, passes[2]), strict=True):
+        # Vision reads the table more reliably on a crop; keep the header from a full-page pass.
+        crop = [Cell(c.text, c.x, 0.3 + c.y * 0.45, c.right) for c in ocr_cells(recognize_text(png))]
+        yield [c for c in header if c.y < 0.3 or c.y > 0.75] + crop
+
+
+def is_detail_screenshot(cells):
+    return any(c.compact == "发票详情" and c.x < 0.1 and c.y < 0.1 for c in cells)
+
+
+def repair_rate(cell):
+    """OCR may read "%" as a digit (13% -> 139, 6% -> 6%6); keep a known VAT rate prefix."""
+    match = re.fullmatch(r"([0-9]{1,2})(?:%[0-9]|[0-9])", cell.compact)
+    if match and match.group(1) in OCR_RATES and cell.compact not in OCR_RATES:
+        return Cell(f"{match.group(1)}%", cell.x, cell.y, cell.right)
+    return cell
 
 
 def recognize_text(png):
@@ -190,6 +255,53 @@ def buyer_fields(header_cells, tolerance):
 
 def parse_invoice(data, expected_number: str | None, category):
     cells, scanned = read_cells(data)
+    if not (scanned and is_detail_screenshot(cells)):
+        return parse_cells(cells, scanned, expected_number, category)
+    # Screenshots of the tax portal's invoice details are low resolution; a single OCR pass may
+    # misread digits or names, so combine several passes and keep only values they agree on.
+    parsed = []
+    errors = []
+    passes = 0
+    for passes, candidate in enumerate(detail_screenshot_passes(data, cells), 1):
+        try:
+            parsed.append(parse_cells(candidate, True, expected_number, category))
+        except InvoiceError as error:
+            errors.append(str(error))
+    try:
+        return consensus_rows(parsed)
+    except InvoiceError as error:
+        mismatch = next((e for e in errors if e.startswith("文件名发票号码")), None)
+        if mismatch and expected_number is not None:
+            raise InvoiceError(mismatch) from None
+        detail = f"；常见错误：{Counter(errors).most_common(1)[0][0]}" if errors else ""
+        raise InvoiceError(f"发票详情截图识别不可靠（{passes} 次识别中 {len(parsed)} 次通过校验，{error}）"
+                           f"，请使用更清晰的截图或 PDF{detail}") from None
+
+
+def consensus_rows(parsed):
+    def winner(values, field):
+        ranked = Counter(values).most_common(2)
+        if not ranked or len(ranked) == 2 and ranked[0][1] == ranked[1][1]:
+            raise InvoiceError(f"{field}不一致")
+        return ranked[0][0]
+
+    text_columns = (9, 10, 11, 13, 14)
+    structure = Counter(
+        json.dumps([[v for i, v in enumerate(row) if i not in text_columns] for row in rows]) for rows in parsed
+    )
+    ranked = structure.most_common(1)
+    if not ranked or ranked[0][1] < 2 or ranked[0][1] * 2 <= len(parsed):
+        raise InvoiceError("发票号码、日期或金额不一致")
+    agreed = [rows for rows in parsed if json.dumps(
+        [[v for i, v in enumerate(row) if i not in text_columns] for row in rows]) == ranked[0][0]]
+    result = [list(row) for row in agreed[0]]
+    for index, row in enumerate(result):
+        for column in text_columns:
+            row[column] = winner((rows[index][column] for rows in agreed), HEADERS[column])
+    return result
+
+
+def parse_cells(cells, scanned, expected_number: str | None, category):
     small = 0.009
     amount_header = exactly_one((c for c in cells if c.compact == "金额"), "金额表头")
     rate_header = exactly_one((c for c in cells if c.compact == "税率/征收率"), "税率表头")
@@ -263,6 +375,8 @@ def parse_invoice(data, expected_number: str | None, category):
         return list(money_cells(row, amount_header.x - 0.055, rate_header.x))
 
     detail = [c for c in cells if project_header.y + small < c.y < total_label.y - small]
+    if scanned:
+        detail = [repair_rate(c) if rate_header.x - 0.01 <= c.x < tax_header.x - 0.06 else c for c in detail]
     rates = sorted((
         c for c in detail if rate_header.x - 0.01 <= c.x < tax_header.x - 0.06
         and (c.compact in ZERO_RATE_LABELS or RATE.fullmatch(c.compact.removesuffix("%"))
@@ -275,6 +389,9 @@ def parse_invoice(data, expected_number: str | None, category):
     name_lines = []
     for cell in names:
         project = normalize("NFKC", cell.text).replace("※", "*").replace("饗饮", "餐饮") if scanned else cell.text
+        if scanned and not PROJECT.fullmatch(project):
+            # OCR often reads the closing "*" of the tax category as "8" or "$".
+            project = re.sub(r"^\*([\u4e00-\u9fff]+)[8$](?=[^*]+$)", r"*\1*", project)
         if PROJECT.fullmatch(project):
             name_lines.append((cell.y, project))
         elif name_lines:

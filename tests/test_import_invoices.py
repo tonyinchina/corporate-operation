@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 from src.sr_invoice import import_invoices as importer_module
-from src.sr_invoice.import_invoices import Cell, HEADERS, InvoiceError, buyer_fields, import_invoices, main, read_csv
+from src.sr_invoice.import_invoices import (
+    Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main, ocr_cells, read_csv, repair_rate,
+)
 
 
 class ImportTests(unittest.TestCase):
@@ -57,6 +59,32 @@ class ImportTests(unittest.TestCase):
             Cell("统一社会信用代码/纳税人识别号：91310114 7442153036", 0.057, 0.22, 0.497),
         ]
         self.assertEqual(buyer_fields(ocr + seller, 0.009), ("购买公司", "913101147442153036"))
+
+    def test_ocr_cells_repair_detail_screenshot_labels_and_rates(self):
+        cells = ocr_cells([
+            Cell("各称：购买公司", 0.06, 0.24, 0.24),
+            Cell("统一社会信用代码/钠税人识别号：91310116579107324T", 0.06, 0.28, 0.38),
+            Cell("金额 税率/征收串", 0.702, 0.33, 0.813),
+        ])
+        self.assertEqual([c.text for c in cells], [
+            "名称：购买公司", "统一社会信用代码/纳税人识别号：91310116579107324T", "金额", "税率/征收率",
+        ])
+        self.assertLess(cells[2].right, cells[3].x)
+        self.assertEqual([repair_rate(Cell(t, 0.75, 0.36, 0.79)).text for t in ("139", "6%6", "13%", "13", "88")],
+                         ["13%", "6%", "13%", "13", "88"])
+
+    def test_detail_screenshot_consensus_votes_text_and_rejects_amount_disagreement(self):
+        row = ["", "false", self.number, "2026-12-15", "644.23", "13", "83.75", "727.98", "汽油费",
+               "*汽油*92号车用汽油(VIB)", "销售公司", "91310000834486035U", "数电票(增值税专用发票)",
+               "购买公司", "91310116579107324T"]
+        misread = row.copy()
+        misread[9] = "*气油*92号车用汽油(VIB)"
+        self.assertEqual(consensus_rows([[row], [misread], [row]]), [row])
+        with self.assertRaisesRegex(InvoiceError, "不一致"):
+            consensus_rows([[row], [misread]])
+        wrong_amount = [*row[:4], "614.23", *row[5:]]
+        with self.assertRaisesRegex(InvoiceError, "金额不一致"):
+            consensus_rows([[row], [wrong_amount]])
 
     def test_legacy_csv_gets_buyer_fields_without_renumbering(self):
         self.add_pdf(b"existing")
