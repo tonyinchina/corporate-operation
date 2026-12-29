@@ -32,16 +32,23 @@
       <p class="notice" role="status">{{ item.error }}</p>
       {% else %}
       {% set recommendation = recommendations.get(item.index) %}
-      {% set choice = choices.get(item.index, (suggested_type or '', recommendation.category if recommendation else '')) %}
+      {% set detected_type = detected_types.get(item.index, '') %}
+      {% set default_type = detected_type if auto_detect_type else (suggested_type or '') %}
+      {% set choice = choices.get(item.index, (default_type, recommendation.category if recommendation else '')) %}
       <div class="upload-form">
-        <label>发票类型
-          <select name="type_{{ item.index }}" required>
-            <option value="" disabled{% if not choice[0] %} selected{% endif %}>请选择</option>
-            {% for key, label in invoice_types.items() %}
-            <option value="{{ key }}"{% if choice[0] == key %} selected{% endif %}>{{ label }}</option>
-            {% endfor %}
-          </select>
-        </label>
+        <div>
+          <label>发票类型
+            <select name="type_{{ item.index }}" required>
+              <option value="" disabled{% if not choice[0] %} selected{% endif %}>请选择</option>
+              {% for key, label in invoice_types.items() %}
+              <option value="{{ key }}"{% if choice[0] == key %} selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          {% if auto_detect_type %}
+          <p class="muted recommendation">{{ '自动判别：' ~ invoice_types[detected_type] if detected_type else '无法自动判别，请手动选择发票类型。' }}</p>
+          {% endif %}
+        </div>
         <div>
           <label>发票类别
             <select name="category_{{ item.index }}" required>

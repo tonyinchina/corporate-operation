@@ -11,7 +11,7 @@ from unittest.mock import patch
 from src.sr_invoice import import_invoices as importer_module
 from src.sr_invoice.import_invoices import (
     Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main, merge_label_fragments,
-    ocr_cells, read_csv, repair_rate,
+    ocr_cells, parse_cells, read_csv, repair_rate,
 )
 
 
@@ -95,6 +95,29 @@ class ImportTests(unittest.TestCase):
         wrong_amount = [*row[:4], "614.23", *row[5:]]
         with self.assertRaisesRegex(InvoiceError, "金额不一致"):
             consensus_rows([[row], [wrong_amount]])
+
+    def test_discount_line_and_wide_right_aligned_total_are_parsed(self):
+        cells = [
+            Cell("发票号码:", 0.746, 0.076, 0.808), Cell(self.number, 0.817, 0.077, 0.949),
+            Cell("电子发票(增值税专用发票)", 0.294, 0.094, 0.716),
+            Cell("开票日期:", 0.746, 0.114, 0.808), Cell("2026年10月31日", 0.817, 0.115, 0.909),
+            Cell("名称:购买公司", 0.067, 0.251, 0.279), Cell("名称:销售公司", 0.537, 0.252, 0.755),
+            Cell("统一社会信用代码/纳税人识别号:91310116579107324T", 0.067, 0.324, 0.436),
+            Cell("统一社会信用代码/纳税人识别号:91310114666025597Y", 0.537, 0.325, 0.903),
+            Cell("项目名称", 0.096, 0.381, 0.155), Cell("金  额", 0.738, 0.383, 0.774),
+            Cell("税率/征收率", 0.787, 0.381, 0.877), Cell("税  额", 0.932, 0.381, 0.969),
+            Cell("*电子计算机*笔记本电脑", 0.042, 0.402, 0.254), Cell("12167.26", 0.602, 0.404, 0.654),
+            Cell("12167.26", 0.723, 0.405, 0.775), Cell("13%", 0.807, 0.403, 0.824),
+            Cell("1581.74", 0.925, 0.404, 0.971),
+            Cell("*电子计算机*笔记本电脑", 0.042, 0.465, 0.254), Cell("-857.29", 0.729, 0.468, 0.775),
+            Cell("13%", 0.807, 0.466, 0.824), Cell("-111.45", 0.925, 0.467, 0.971),
+            Cell("合", 0.100, 0.665, 0.115), Cell("¥11309.97", 0.662, 0.662, 0.729),
+            Cell("¥1470.29", 0.912, 0.662, 0.971),
+            Cell("价税合计(大写)", 0.092, 0.712, 0.190), Cell("¥12780.26", 0.747, 0.719, 0.827),
+        ]
+        rows = parse_cells(cells, False, self.number, "设备费")
+        self.assertEqual([row[4:8] + row[9:10] for row in rows],
+                         [["11309.97", "13", "1470.29", "12780.26", "*电子计算机*笔记本电脑"]])
 
     def test_legacy_csv_gets_buyer_fields_without_renumbering(self):
         self.add_pdf(b"existing")

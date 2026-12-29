@@ -37,6 +37,7 @@ class InvoiceAppTests(unittest.TestCase):
     number = "00000000000000000001"
 
     def setUp(self):
+        self.enterContext(patch.dict(environ, {"HOST_COMPANY": ""}))
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -698,6 +699,9 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(self.app.test_client().get(url[1]).location, "/login")
         review = self.client.get(url[1]).get_data(as_text=True)
         self.assertEqual(review.count('value="sales" selected'), 2)
+        with patch.dict(environ, {"HOST_COMPANY": "测试购买方"}):
+            auto_review = self.client.get(url[1]).get_data(as_text=True)
+        self.assertEqual(auto_review.count('value="expense" selected'), 2)
         self.assertIn("a-original.pdf", review)
         self.assertIn("发票类别_发票号码.pdf", review)
         self.assertEqual(self.confirm(csrf, url[1], (0, "expense", "办公用品")).status_code, 422)
@@ -762,6 +766,41 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(list_invoices(self.database), [])
         self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
         self.assertEqual(source.read_bytes(), self.number.encode())
+
+    def test_upload_preselects_type_only_when_one_party_matches_host_company(self):
+        csrf = self.login()
+        parties = [
+            ("供应商", "本公司"),
+            ("本公司", "客户"),
+            ("本公司分公司", "客户"),
+            ("本公司", "本公司"),
+        ]
+
+        def recognize(pdf, expected_number, category):
+            index = int(pdf)
+            rows = self.parsed_rows(pdf, f"{index + 1:020}", category)
+            for row in rows:
+                row[10], row[13] = parties[index]
+            return rows
+
+        with (
+            patch.dict(environ, {"HOST_COMPANY": " 本公司 "}),
+            patch("src.sr_invoice.upload.parse_invoice", side_effect=recognize),
+        ):
+            review = self.upload(csrf, [(f"{index}.pdf", str(index).encode()) for index in range(4)]).location
+            page = self.client.get(review).get_data(as_text=True)
+            selects = re.findall(r'<select name="type_\d+" required>(.*?)</select>', page, re.S)
+            self.assertEqual(
+                [re.findall(r'<option value="([^"]*)"[^>]* selected>', select) for select in selects],
+                [["expense"], ["sales"], [""], [""]],
+            )
+            response = self.confirm(
+                csrf, review, (0, "expense", "办公用品"), (1, "expense", "服务费"),
+                (2, "sales", "服务费"), (3, "expense", "办公用品"),
+            )
+        self.assertEqual(response.status_code, 303)
+        self.assertTrue((self.archive / "expense" / f"服务费_{2:020}.pdf").is_file())
+        self.assertTrue((self.archive / "sales" / f"服务费_{3:020}.pdf").is_file())
 
     def test_upload_converts_image_and_skips_duplicate_number_across_formats(self):
         csrf = self.login()

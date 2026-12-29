@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from io import BytesIO
 import json
+from os import getenv
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -10,7 +11,7 @@ from flask import Blueprint, abort, current_app, flash, redirect, render_templat
 from openpyxl import Workbook
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from .import_invoices import ImportLog, ImportLogError, InvoiceError, atomic_text_writer, write_import_log
+from .import_invoices import BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceError, atomic_text_writer, write_import_log
 from .invoice_db import (
     INVOICE_TYPES, book_selected_invoices, find_invoice, import_folder, initialize,
     list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked,
@@ -307,11 +308,23 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             item["index"]: suggestion for item in entries if "error" not in item
             and (suggestion := recommend_category(item["name"], item["rows"], history, categories))
         }
+        host_company = getenv("HOST_COMPANY", "").strip()
+        detected_types = {}
+        if host_company:
+            for item in entries:
+                if "error" in item:
+                    continue
+                row = item["rows"][0]
+                buyer_matches = row[BUYER_COLUMNS].strip() == host_company
+                seller_matches = row[10].strip() == host_company
+                if buyer_matches != seller_matches:
+                    detected_types[item["index"]] = "expense" if buyer_matches else "sales"
         return render_template(
             "invoices/review.html", entries=entries, choices=choices, error=error,
             invoice_types={key: INVOICE_TYPES[key] for key in options["invoice_type"]},
             suggested_type=suggested_type, categories=categories, add_index=add_index,
             proposed_category=proposed_category, recommendations=recommendations,
+            auto_detect_type=bool(host_company), detected_types=detected_types,
         ), status
 
     @invoices_blueprint.errorhandler(RequestEntityTooLarge)

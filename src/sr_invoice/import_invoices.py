@@ -410,7 +410,8 @@ def parse_cells(cells, scanned, expected_number: str | None, category):
 
     def money_cells(row, left, right):
         for cell in row:
-            if left <= cell.x < right and cell.right <= right + 0.02:
+            # Amounts are right-aligned, so long values may start left of the column window.
+            if (left <= cell.x or left + 0.03 <= cell.right) and cell.x < right and cell.right <= right + 0.02:
                 text = cell.compact.strip("¥").removeprefix("(小写)").strip("¥")
                 if scanned:
                     text = text.removesuffix("/")
