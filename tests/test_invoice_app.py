@@ -144,6 +144,7 @@ class InvoiceAppTests(unittest.TestCase):
         with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows) as parse:
             imported = self.client.post("/import", data={"csrf": csrf}, follow_redirects=True)
             self.assertIn("新增 1 张发票", imported.get_data(as_text=True))
+            self.assertIn("导入失败 0 个文件", imported.get_data(as_text=True))
             self.assertIn("20.90", imported.get_data(as_text=True))
             changed = self.client.post(f"/invoices/{self.uid()}/status", data={"csrf": csrf, "status": "booked"})
             self.assertEqual(changed.status_code, 303)
@@ -175,6 +176,7 @@ class InvoiceAppTests(unittest.TestCase):
                 result = self.client.post("/import", data={"csrf": csrf})
             parse.assert_called_once()
         self.assertEqual(result.status_code, 422)
+        self.assertIn("导入失败 1 个文件", result.get_data(as_text=True))
         self.assertIn("sales/错误命名.pdf", result.get_data(as_text=True))
         self.assertEqual(list_invoices(self.database), [])
 
@@ -892,19 +894,24 @@ class InvoiceAppTests(unittest.TestCase):
             page = self.client.get(response.location).get_data(as_text=True)
             self.assertIn("与本批另一文件重复", page)
             self.assertIn("不支持的文件类型", page)
+            self.assertIn("分析失败 1 个文件", page)
             self.assertIn(self.number, page)
             self.assertIn("购买方名称：测试购买方", page)
             self.assertEqual(list_invoices(self.database), [])
             self.assertEqual(list((self.archive / "sales").iterdir()), [])
             duplicate_review = self.upload(csrf, [("改名.png", png)]).location
             conflict_review = self.upload(csrf, [("改名.png", png)]).location
-            self.assertEqual(self.confirm(csrf, response.location, (0, "sales", "办公用品")).status_code, 303)
+            confirmed = self.confirm(csrf, response.location, (0, "sales", "办公用品"))
+            self.assertEqual(confirmed.status_code, 303)
+            self.assertIn("导入失败 1 个文件", self.client.get(confirmed.location).get_data(as_text=True))
             archive, = (self.archive / "sales").glob("*.pdf")
             original = archive.read_bytes()
             self.assertEqual(archive.name, f"办公用品_{self.number}.pdf")
             duplicate = self.confirm(csrf, duplicate_review, (0, "sales", "办公用品"))
             self.assertEqual(duplicate.status_code, 303)
-            self.assertIn("跳过 1 张已入库发票", self.client.get(duplicate.location).get_data(as_text=True))
+            summary = self.client.get(duplicate.location).get_data(as_text=True)
+            self.assertIn("跳过 1 张已入库发票", summary)
+            self.assertIn("导入失败 0 个文件", summary)
             with self.assertLogs("app", level="WARNING"):
                 cross_type = self.confirm(csrf, conflict_review, (0, "expense", "办公用品"))
             self.assertEqual(cross_type.status_code, 422)

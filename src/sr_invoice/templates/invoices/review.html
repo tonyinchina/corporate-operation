@@ -13,6 +13,8 @@
   {% endif %}
   {% set skipped = entries | selectattr('already_imported', 'defined') | list | length %}
   {% if skipped %}<p class="notice" role="status">已跳过 {{ skipped }} 个发票号码已入库的文件。</p>{% endif %}
+  {% set failed = entries | selectattr('error', 'defined') | rejectattr('duplicate') | list | length %}
+  {% if failed %}<p class="notice" role="status">分析失败 {{ failed }} 个文件，原因见下方。</p>{% endif %}
   {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
   <form method="post">
     <input type="hidden" name="csrf" value="{{ session.csrf }}">

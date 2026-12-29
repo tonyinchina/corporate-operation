@@ -211,6 +211,10 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
                 raise
             flash("导入已完成，但日志未能保存，请检查日志目录权限或查看终端日志。")
 
+    def import_failure_message(run_log: ImportLog) -> str:
+        failed = sum(entry.status == "rejected" for entry in run_log.files)
+        return f"导入失败 {failed} 个文件。"
+
     @invoices_blueprint.post("/import")
     def scan():
         try:
@@ -221,14 +225,15 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             return render_dashboard(error="无法写入导入日志，请检查日志目录权限或查看终端日志。"), 500
         except InvoiceError as error:
             current_app.logger.warning("Invoice import rejected: %s", error)
-            return render_dashboard(error=str(error)), 422
+            return render_dashboard(error=f"{import_failure_message(run_log)}\n{error}"), 422
         except OSError as error:
             current_app.logger.exception("Cannot read invoice directory")
             return render_dashboard(error=f"无法读取 {error.filename or folder}，请检查目录和访问权限。"), 422
         if not added and not skipped:
             flash("扫描完成，目录内没有 PDF 发票。")
         else:
-            flash(f"扫描完成：新增 {added} 张发票，跳过 {skipped} 个已导入或重复的文件。")
+            flash(f"扫描完成：新增 {added} 张发票，跳过 {skipped} 个已导入或重复的文件，"
+                  f"{import_failure_message(run_log)}")
         return back_to_dashboard()
 
     @invoices_blueprint.post("/invoices/upload")
@@ -301,17 +306,18 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
                 error, status = "无法写入导入日志，请检查日志目录权限或查看终端日志。", 500
             except InvoiceError as exc:
                 current_app.logger.warning("Invoice confirmation rejected: %s", exc)
-                error, status = str(exc), 422
+                error, status = f"{import_failure_message(run_log)}\n{exc}", 422
             except OSError:
                 current_app.logger.exception("Cannot archive uploaded invoices")
-                error, status = "无法归档发票，请检查数据目录权限或查看终端日志。", 500
+                error, status = f"{import_failure_message(run_log)}无法归档发票，请检查数据目录权限或查看终端日志。", 500
             else:
                 try:
                     discard_draft(draft)
                 except OSError:
                     current_app.logger.exception("Cannot remove confirmed invoice draft")
                     flash("发票已入库，但暂存文件未能立即清理。")
-                flash(f"确认完成：新增并归档 {added} 张发票，跳过 {skipped} 张已入库发票。")
+                flash(f"确认完成：新增并归档 {added} 张发票，跳过 {skipped} 张已入库发票，"
+                      f"{import_failure_message(run_log)}")
                 return back_to_dashboard()
         history = load_category_history(database)
         recommendations = {

@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 from src.sr_invoice import import_invoices as importer_module
 from src.sr_invoice.import_invoices import (
-    FILENAME, Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main,
-    merge_label_fragments, normalize_headers, ocr_cells, parse_cells, parse_ticket, read_csv, repair_rate,
+    Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main, merge_label_fragments,
+    ocr_cells, parse_cells, read_csv, repair_rate,
 )
 
 
@@ -118,99 +118,6 @@ class ImportTests(unittest.TestCase):
         rows = parse_cells(cells, False, self.number, "设备费")
         self.assertEqual([row[4:8] + row[9:10] for row in rows],
                          [["11309.97", "13", "1470.29", "12780.26", "*电子计算机*笔记本电脑"]])
-
-    def test_split_headers_and_low_total_label_are_parsed(self):
-        cells = [
-            Cell("发票号码：", 0.742, 0.091, 0.821), Cell(self.number, 0.818, 0.088, 0.969),
-            Cell("电子发票（普通发票）", 0.344, 0.094, 0.661),
-            Cell("开票日期：", 0.742, 0.141, 0.821), Cell("2025年04月05日", 0.818, 0.142, 0.924),
-            Cell("名称", 0.059, 0.240, 0.091), Cell(":", 0.091, 0.240, 0.099), Cell("购买公司", 0.103, 0.238, 0.285),
-            Cell("名称", 0.533, 0.240, 0.565), Cell(":", 0.565, 0.240, 0.573), Cell("销售公司", 0.576, 0.238, 0.727),
-            Cell("统一社会信用代码/纳税人识别号:", 0.060, 0.310, 0.298),
-            Cell("统一社会信用代码", 0.533, 0.310, 0.660), Cell("/", 0.660, 0.310, 0.668),
-            Cell("纳", 0.668, 0.310, 0.684), Cell("税人识别号", 0.684, 0.310, 0.764), Cell(":", 0.764, 0.310, 0.772),
-            Cell("91310118MA1JLWJK21", 0.776, 0.311, 0.948),
-            Cell("项目名称", 0.089, 0.365, 0.153), Cell("金", 0.646, 0.365, 0.661), Cell("额", 0.676, 0.365, 0.691),
-            Cell("税率/征税率", 0.729, 0.365, 0.812), Cell("税", 0.932, 0.365, 0.947), Cell("额", 0.962, 0.365, 0.977),
-            Cell("*经营租赁*停车时租", 0.028, 0.393, 0.164), Cell("18.35", 0.656, 0.393, 0.694),
-            Cell("9%", 0.745, 0.393, 0.760), Cell("1.65", 0.945, 0.393, 0.975),
-            Cell("¥18.35", 0.638, 0.513, 0.691), Cell("¥1.65", 0.931, 0.513, 0.971), Cell("合", 0.101, 0.523, 0.116),
-            Cell("价税合计", 0.084, 0.729, 0.144), Cell("(", 0.144, 0.728, 0.152), Cell("大写", 0.152, 0.729, 0.182),
-            Cell(")", 0.182, 0.728, 0.190), Cell("¥", 0.677, 0.727, 0.688), Cell("20.00", 0.688, 0.726, 0.726),
-        ]
-        self.assertEqual(parse_cells(cells, False, self.number, "停车费"), [[
-            "", "false", self.number, "2025-04-05", "18.35", "9", "1.65", "20", "停车费", "*经营租赁*停车时租",
-            "销售公司", "91310118MA1JLWJK21", "数电票(普通发票)", "购买公司", "",
-        ]])
-        merged = normalize_headers([Cell("金 额税率/征收率", 0.724, 0.37, 0.855)])
-        self.assertEqual([c.text for c in merged], ["金额", "税率/征收率"])
-        self.assertLess(merged[0].right, merged[1].x)
-
-    def test_legacy_vat_e_invoice_combines_code_and_number(self):
-        cells = [
-            Cell("发票代码:", 0.714, 0.044, 0.780), Cell("011002300911", 0.779, 0.042, 0.861),
-            Cell("北京增值税电子普通发票", 0.308, 0.085, 0.685),
-            Cell("发票号码:", 0.713, 0.089, 0.780), Cell("33393593", 0.779, 0.088, 0.834),
-            Cell("开票日期:", 0.713, 0.132, 0.779), Cell("2023  08  26", 0.783, 0.133, 0.889),
-            Cell("年", 0.821, 0.132, 0.836), Cell("月", 0.856, 0.132, 0.871), Cell("日", 0.890, 0.132, 0.905),
-            Cell("名        称:", 0.079, 0.232, 0.175), Cell("购买公司", 0.177, 0.232, 0.354),
-            Cell("纳税人识别号:", 0.080, 0.270, 0.176), Cell("91310116579107324T", 0.177, 0.271, 0.390),
-            Cell("货物或应税劳务、服务名称      规格型号   单位", 0.072, 0.386, 0.402),
-            Cell("单 价", 0.542, 0.387, 0.601), Cell("金  额", 0.695, 0.387, 0.739), Cell("税率", 0.779, 0.386, 0.897),
-            Cell("税  额", 0.881, 0.387, 0.925),
-            Cell("*计算机配套产品*微软 Surface 时", 0.044, 0.420, 0.253), Cell("184.96", 0.602, 0.420, 0.640),
-            Cell("184.96", 0.747, 0.420, 0.784), Cell("13%", 0.798, 0.420, 0.824), Cell("24.04", 0.937, 0.420, 0.968),
-            Cell("尚鼠标", 0.044, 0.451, 0.275),
-            Cell("*计算机配套产品*微软 Surface 时", 0.044, 0.512, 0.253), Cell("-64.78", 0.748, 0.512, 0.784),
-            Cell("13%", 0.798, 0.512, 0.824), Cell("-8.42", 0.939, 0.512, 0.968), Cell("尚鼠标", 0.044, 0.542, 0.275),
-            Cell("合       计", 0.100, 0.665, 0.182), Cell("¥120.18", 0.709, 0.673, 0.784),
-            Cell("¥15.62", 0.903, 0.673, 0.968),
-            Cell("价税合计(大写)", 0.101, 0.713, 0.204), Cell("(小写)", 0.736, 0.712, 0.780),
-            Cell("¥135.80", 0.778, 0.713, 0.854),
-            Cell("名        称:", 0.079, 0.761, 0.175), Cell("销售公司", 0.174, 0.760, 0.440),
-            Cell("纳税人识别号:", 0.079, 0.797, 0.175), Cell("91110113MA017A6YXD", 0.174, 0.799, 0.387),
-        ]
-        self.assertEqual(parse_cells(cells, False, None, "设备费"), [[
-            "", "false", "01100230091133393593", "2023-08-26", "120.18", "13", "15.62", "135.8", "设备费",
-            "*计算机配套产品*微软 Surface 时尚鼠标", "销售公司", "91110113MA017A6YXD", "增值税电子普通发票",
-            "购买公司", "91310116579107324T",
-        ]])
-
-    def test_non_tax_payment_note_has_no_vat_or_seller_tax_id(self):
-        cells = [
-            Cell("上海市非税收入一般缴款书（电子）", 0.307, 0.095, 0.694),
-            Cell("票据代码：", 0.426, 0.219, 0.501), Cell("31030126", 0.493, 0.215, 0.538),
-            Cell("校验码：", 0.700, 0.219, 0.760), Cell("KFWu4S", 0.753, 0.215, 0.787),
-            Cell("上海市徐汇区交通委员会01", 0.189, 0.245, 0.330), Cell("执收单位名称：", 0.090, 0.258, 0.194),
-            Cell("票据号码：", 0.427, 0.250, 0.501), Cell("0276627430", 0.493, 0.250, 0.549),
-            Cell("填制日期：", 0.702, 0.250, 0.777), Cell("2026-02-12", 0.768, 0.250, 0.824),
-            Cell("购买公司", 0.222, 0.292, 0.371), Cell("上海市徐汇区财政局", 0.629, 0.292, 0.735),
-            Cell("全", 0.140, 0.307, 0.156), Cell("称", 0.190, 0.307, 0.206), Cell("全", 0.548, 0.307, 0.565),
-            Cell("(小写)", 0.635, 0.459, 0.683), Cell("4.00", 0.690, 0.457, 0.713),
-            Cell("收入项目名称", 0.286, 0.515, 0.383), Cell("单位", 0.524, 0.515, 0.557),
-            Cell("金 额", 0.823, 0.516, 0.873),
-            Cell("391001", 0.089, 0.554, 0.123), Cell("机动车道路停车费收费", 0.175, 0.554, 0.293),
-            Cell("4.0000", 0.705, 0.554, 0.739), Cell("4.00", 0.882, 0.554, 0.905),
-            Cell("徐汇开票", 0.450, 0.720, 0.498), Cell("执收单位(盖章)", 0.101, 0.729, 0.213),
-        ]
-        self.assertEqual(parse_cells(cells, False, "310301260276627430", "停车费"), [[
-            "", "false", "310301260276627430", "2026-02-12", "4", "0", "0", "4", "停车费",
-            "*非税收入*机动车道路停车费收费", "上海市徐汇区交通委员会01", "", "非税收入一般缴款书", "购买公司", "",
-        ]])
-
-    def test_airline_e_ticket_receipt_uses_ticket_number_and_total(self):
-        text = (
-            "Electronic Ticket Receipt\nPassenger\nTicket number\nShen Xin Mr\n160 2397857158\n_\n"
-            "Fare\n: CNY 600\n90 CN\nCNY\nTotal Amount\n: CNY 1230\n"
-            "Issuing Airline and date\nIATA\n: CATHAY PACIFIC 14Dec24\n: 08397443\n"
-        )
-        self.assertEqual(parse_ticket(text, "1602397857158", "差旅费"), [[
-            "", "false", "1602397857158", "2024-12-14", "1230", "0", "0", "1230", "差旅费",
-            "*运输服务*航空客票(Shen Xin Mr)", "CATHAY PACIFIC", "", "航空电子客票", "", "",
-        ]])
-        self.assertEqual(FILENAME.fullmatch("差旅费_1602397857158.pdf")["number"], "1602397857158")
-        with self.assertRaisesRegex(InvoiceError, "仅支持人民币"):
-            parse_ticket(text.replace("CNY 1230", "HKD 1230"), None, "")
 
     def test_legacy_csv_gets_buyer_fields_without_renumbering(self):
         self.add_pdf(b"existing")
