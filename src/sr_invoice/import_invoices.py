@@ -34,8 +34,15 @@ HEADERS = (
     "购买方名称", "购买方纳税人识别号",
 )
 BUYER_COLUMNS = len(HEADERS) - 2
-FILENAME = re.compile(r"(?P<category>[^_]+)_(?P<number>[0-9]{20})(?: ?\([0-9]+\))?\.pdf", re.I)
-NUMBER = re.compile(r"[0-9]{20}")
+# 20 digits: 数电票 and legacy e-invoices (发票代码 + 发票号码); 18: 非税收入缴款书 (票据代码 + 票据号码);
+# 13: airline e-ticket numbers.
+NUMBER_PATTERN = r"[0-9]{20}|[0-9]{18}|[0-9]{13}"
+FILENAME = re.compile(rf"(?P<category>[^_]+)_(?P<number>{NUMBER_PATTERN})(?: ?\([0-9]+\))?\.pdf", re.I)
+NUMBER = re.compile(NUMBER_PATTERN)
+LEGACY_TITLE = re.compile(r"增值税电子(普通|专用)发票$")
+NONTAX_TITLE = re.compile(r"非税收入(.*缴款书)")
+SPLIT_LABELS = ("金额", "税额", "单价", "数量", "价税合计(大写)")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 SCANNED_TITLE = re.compile(
     r"电子发(?:[票素慕米瓢]|嘉。|系味)[~:K]?(?:\({1,2}|《)(?:[普晉營焙][通頭頌]|音婚)发票\)"
 )
@@ -147,16 +154,37 @@ def native_cells(page):
 
 
 @contextmanager
-def open_page(data):
+def open_document(data):
     if not data.startswith(b"%PDF-"):
         raise InvoiceError("文件不是有效的 PDF")
     try:
         with pymupdf.open(stream=data, filetype="pdf") as document:
-            if document.needs_pass or len(document) != 1:
-                raise InvoiceError("只支持未加密的单页数电发票")
-            yield document[0]
+            yield document
     except pymupdf.FileDataError as error:
         raise InvoiceError(f"PDF 损坏：{error}") from error
+
+
+@contextmanager
+def open_page(data):
+    with open_document(data) as document:
+        if document.needs_pass or len(document) != 1:
+            raise InvoiceError("只支持未加密的单页数电发票")
+        yield document[0]
+
+
+def ticket_text(data):
+    """Return the full text of an airline e-ticket receipt (multi-page), or None for other documents."""
+    with open_document(data) as document:
+        if document.needs_pass or not len(document) or "Electronic Ticket Receipt" not in document[0].get_text():
+            return None
+        return "\n".join(page.get_text() for page in document)
+
+
+def native_template(cells):
+    return any(
+        cell.compact == "项目名称" or LEGACY_TITLE.search(cell.compact) or NONTAX_TITLE.search(cell.compact)
+        for cell in cells
+    )
 
 
 def ocr_scale(page, limit=3.25):
@@ -166,7 +194,7 @@ def ocr_scale(page, limit=3.25):
 def read_cells(data):
     with open_page(data) as page:
         cells = native_cells(page)
-        if any(cell.compact == "项目名称" for cell in cells):
+        if native_template(cells):
             return cells, False
         if sys.platform != "darwin":
             raise InvoiceError("此 PDF 需要扫描件 OCR，当前仅支持 macOS")
@@ -265,7 +293,7 @@ def merge_label_fragments(cells, tolerance):
     merged = []
     used = set()
     for start in cells:
-        if id(start) in used or start.compact not in {"名", "统一社会信用代码"}:
+        if id(start) in used or start.compact not in {"名", "名称", "统一社会信用代码"}:
             continue
         run = [start]
         for cell in sorted((c for c in cells if abs(c.y - start.y) <= tolerance and c.x > start.x),
@@ -280,7 +308,56 @@ def merge_label_fragments(cells, tolerance):
     return [c for c in cells if id(c) not in used] + merged
 
 
-def buyer_fields(header_cells, tolerance):
+def normalize_headers(cells):
+    """Normalize table labels that some issuers split per character (金 / 额, 价税合计 / ( / 大写 / )),
+    merge with a neighbor (金 额税率/征收率) or misspell (税率/征税率)."""
+    normalized = []
+    for cell in cells:
+        text = normalize("NFKC", cell.text)
+        compact = cell.compact
+        if compact in {"税率/征税率", "金额税率/征收率", "金额税率/征税率"}:
+            if compact.startswith("金额"):
+                split = cell.x + (cell.right - cell.x) * text.index("税") / len(text)
+                normalized.append(Cell("金额", cell.x, cell.y, split - 0.005))
+                cell = Cell("税率/征收率", split, cell.y, cell.right)
+            else:
+                cell = Cell("税率/征收率", cell.x, cell.y, cell.right)
+        normalized.append(cell)
+    used = set()
+    merged = []
+    for start in sorted(normalized, key=lambda c: c.x):
+        if id(start) in used or not any(label.startswith(start.compact) and label != start.compact
+                                        for label in SPLIT_LABELS if start.compact):
+            continue
+        run = [start]
+        text = start.compact
+        for cell in sorted((c for c in normalized if abs(c.y - start.y) <= 0.004 and c.x > start.x
+                            and id(c) not in used), key=lambda c: c.x):
+            if cell.x - run[-1].right > 0.035 or not any(label.startswith(text + cell.compact)
+                                                         for label in SPLIT_LABELS):
+                break
+            run.append(cell)
+            text += cell.compact
+            if text in SPLIT_LABELS:
+                used.update(id(c) for c in run)
+                merged.append(Cell(text, start.x, start.y, cell.right))
+                break
+    return [c for c in normalized if id(c) not in used] + merged
+
+
+def line_value(cells, label, tolerance):
+    """Text after `label:` on the label's line, up to the next label."""
+    start = exactly_one((c for c in cells if c.compact.startswith(label)), f"{label}标签")
+    parts = re.split(r"[:：]", start.text, maxsplit=1)[1:]
+    for cell in sorted((c for c in cells if c.x > start.x and abs(c.y - start.y) <= tolerance
+                        and c is not start), key=lambda c: c.x):
+        if ":" in cell.compact:
+            break
+        parts.append(cell.text)
+    return normalize("NFKC", " ".join(parts)).strip()
+
+
+def buyer_fields(header_cells, tolerance, party="购买方"):
     left = [c for c in header_cells if c.x < 0.5 and c.right <= 0.5]
 
     def value(pattern, field):
@@ -292,18 +369,21 @@ def buyer_fields(header_cells, tolerance):
                         if c.x > label.x + 0.018
                         and abs(c.y - label.y) <= tolerance).strip()
 
-    name = value(re.compile(r"名\s*称\s*:"), "购买方名称")
+    name = value(re.compile(r"名\s*称\s*:"), f"{party}名称")
     if not name:
-        raise InvoiceError("未能识别购买方名称")
+        raise InvoiceError(f"未能识别{party}名称")
     tax_id = re.sub(r"\s+", "", normalize("NFKC", value(
-        re.compile(r"(?:统一社会信用代码\s*/\s*)?纳税人识别号\s*:"), "购买方纳税人识别号",
+        re.compile(r"(?:统一社会信用代码\s*/\s*)?纳税人识别号\s*:"), f"{party}纳税人识别号",
     )))
     if tax_id and not re.fullmatch(r"[A-Z0-9]{15,20}", tax_id):
-        raise InvoiceError("购买方纳税人识别号格式无效")
+        raise InvoiceError(f"{party}纳税人识别号格式无效")
     return name, tax_id
 
 
 def parse_invoice(data, expected_number: str | None, category):
+    text = ticket_text(data)
+    if text is not None:
+        return parse_ticket(text, expected_number, category)
     cells, scanned = read_cells(data)
     if not (scanned and is_detail_screenshot(cells)):
         return parse_cells(cells, scanned, expected_number, category)
@@ -351,26 +431,17 @@ def consensus_rows(parsed):
     return result
 
 
-def parse_cells(cells, scanned, expected_number: str | None, category):
-    small = 0.009
-    amount_header = exactly_one((c for c in cells if c.compact == "金额"), "金额表头")
-    rate_header = exactly_one((c for c in cells if c.compact == "税率/征收率"), "税率表头")
-    tax_header = exactly_one((c for c in cells if c.compact == "税额"), "税额表头")
-    project_header = exactly_one((c for c in cells if c.compact == "项目名称"), "项目名称表头")
-    gross_label = exactly_one((c for c in cells if c.compact == "价税合计(大写)"), "价税合计标签")
-    total_label = exactly_one((
-        c for c in cells
-        if c.x < 0.25 and project_header.y < c.y < gross_label.y
-        and c.compact in {"合", "合计"}
-    ), "明细合计标签")
+def check_number(invoice_number, expected_number):
+    if expected_number is not None and invoice_number != expected_number:
+        raise InvoiceError(f"文件名发票号码 {expected_number} 与票面 {invoice_number} 不一致")
 
-    header_cells = merge_label_fragments([c for c in cells if c.y < project_header.y - small], small)
+
+def digital_fields(header_cells, scanned, expected_number, small):
     invoice_number = exactly_one((
         match.group() for c in header_cells if c.x > 0.68
         for match in re.finditer(r"(?<![0-9])[0-9]{20}(?![0-9])", c.compact)
     ), "票面发票号码")
-    if expected_number is not None and invoice_number != expected_number:
-        raise InvoiceError(f"文件名发票号码 {expected_number} 与票面 {invoice_number} 不一致")
+    check_number(invoice_number, expected_number)
     issued = exactly_one((
         date(*(int(value) for value in match.groups())).isoformat()
         for c in header_cells if c.x > 0.68
@@ -405,6 +476,57 @@ def parse_cells(cells, scanned, expected_number: str | None, category):
         weighted = sum(CREDIT_ALPHABET.index(c) * w for c, w in zip(seller_id[:-1], CREDIT_WEIGHTS, strict=True))
         if seller_id[-1] != CREDIT_ALPHABET[-weighted % 31]:
             raise InvoiceError("扫描件的销售方统一社会信用代码校验失败")
+    return invoice_number, issued, f"数电票({kind})", buyer, buyer_id, seller, seller_id
+
+
+def legacy_fields(header_cells, seller_cells, title, expected_number, small):
+    """Header of a pre-数电 增值税电子发票: number = 发票代码 (12 digits) + 发票号码 (8 digits)."""
+    code = exactly_one(re.findall(r"(?<![0-9])[0-9]{12}(?![0-9])", line_value(header_cells, "发票代码", small)),
+                       "发票代码")
+    serial = exactly_one(re.findall(r"(?<![0-9])[0-9]{8}(?![0-9])", line_value(header_cells, "发票号码", small)),
+                         "发票号码")
+    invoice_number = code + serial
+    check_number(invoice_number, expected_number)
+    match = re.search(r"([0-9]{4})\D+([0-9]{1,2})\D+([0-9]{1,2})", line_value(header_cells, "开票日期", small))
+    if not match:
+        raise InvoiceError("开票日期应恰好识别到一个值，实际 0 个")
+    issued = date(*(int(value) for value in match.groups())).isoformat()
+    buyer, buyer_id = buyer_fields(header_cells, small)
+    seller, seller_id = buyer_fields(seller_cells, small, "销售方")
+    if not seller_id:
+        raise InvoiceError("未能识别销售方纳税人识别号")
+    return invoice_number, issued, f"增值税电子{title.group(1)}发票", buyer, buyer_id, seller, seller_id
+
+
+def parse_cells(cells, scanned, expected_number: str | None, category):
+    small = 0.009
+    cells = normalize_headers(cells)
+    if any(NONTAX_TITLE.search(c.compact) for c in cells):
+        return parse_nontax(cells, expected_number, category, small)
+    legacy = next((match for c in cells if c.y < 0.15 and (match := LEGACY_TITLE.search(c.compact))), None)
+    amount_header = exactly_one((c for c in cells if c.compact == "金额"), "金额表头")
+    rate_header = exactly_one((
+        c for c in cells if c.compact == "税率/征收率" or legacy and c.compact == "税率"
+    ), "税率表头")
+    tax_header = exactly_one((c for c in cells if c.compact == "税额"), "税额表头")
+    project_header = exactly_one((
+        c for c in cells if c.compact == "项目名称" or legacy and c.compact.startswith("货物或应税劳务")
+    ), "项目名称表头")
+    gross_label = exactly_one((c for c in cells if c.compact == "价税合计(大写)"), "价税合计标签")
+    total_label = exactly_one((
+        c for c in cells
+        if c.x < 0.25 and project_header.y < c.y < gross_label.y
+        and c.compact in {"合", "合计"}
+    ), "明细合计标签")
+
+    header_cells = merge_label_fragments([c for c in cells if c.y < project_header.y - small], small)
+    if legacy:
+        seller_cells = [c for c in cells if c.y > gross_label.y + small]
+        invoice_number, issued, kind, buyer, buyer_id, seller, seller_id = legacy_fields(
+            header_cells, seller_cells, legacy, expected_number, small)
+    else:
+        invoice_number, issued, kind, buyer, buyer_id, seller, seller_id = digital_fields(
+            header_cells, scanned, expected_number, small)
 
     def line(y):
         return [c for c in cells if abs(c.y - y) <= small]
@@ -472,6 +594,9 @@ def parse_cells(cells, scanned, expected_number: str | None, category):
             group[2].append(project)
 
     total_line = line(total_label.y)
+    if not amount_cells(total_line):
+        # Some issuers print the 合计 label slightly below its amounts.
+        total_line = [c for c in cells if abs(c.y - total_label.y) <= 0.015]
     net = exactly_one(amount_cells(total_line), "合计金额")
     total_taxes = tax_cells(total_line)
     tax = ZERO if not total_taxes and all(c.compact in ZERO_RATE_LABELS for c in rates) else exactly_one(total_taxes, "合计税额")
@@ -482,9 +607,82 @@ def parse_cells(cells, scanned, expected_number: str | None, category):
     return [
         ["", "false", invoice_number, issued, decimal_text(amount), decimal_text(rate),
          decimal_text(tax_amount), decimal_text(amount + tax_amount), category, ";".join(projects),
-         seller, seller_id, f"数电票({kind})", buyer, buyer_id]
+         seller, seller_id, kind, buyer, buyer_id]
         for rate, (amount, tax_amount, projects) in sorted(groups.items())
     ]
+
+
+def parse_nontax(cells, expected_number, category, small):
+    """上海市非税收入一般缴款书（电子）: number = 票据代码 (8 digits) + 票据号码 (10 digits), no VAT."""
+    def field(label, pattern):
+        return exactly_one(re.findall(pattern, line_value(cells, label, small)), label)
+
+    title = exactly_one((m for c in cells if (m := NONTAX_TITLE.search(c.compact))), "缴款书标题")
+    number = field("票据代码", r"(?<![0-9])[0-9]{8}(?![0-9])") + field("票据号码", r"(?<![0-9])[0-9]{10}(?![0-9])")
+    check_number(number, expected_number)
+    try:
+        issued = date.fromisoformat(field("填制日期", r"[0-9]{4}-[0-9]{2}-[0-9]{2}")).isoformat()
+    except ValueError as error:
+        raise InvoiceError("填制日期无效") from error
+    seller = line_value(cells, "执收单位名称", 0.015)
+    payer = exactly_one((c for c in cells if c.x < 0.5 and c.compact in {"全", "全称"}), "付款人全称标签")
+    buyer = " ".join(c.text for c in sorted(cells, key=lambda c: c.x)
+                     if payer.x + 0.06 < c.x and c.right <= 0.5 and abs(c.y - payer.y) <= 0.025).strip()
+    if not re.search(r"[\u4e00-\u9fff]", seller) or not re.search(r"[\u4e00-\u9fff]", buyer):
+        raise InvoiceError("未能识别执收单位或付款人名称")
+
+    project_header = exactly_one((c for c in cells if c.compact == "收入项目名称"), "收入项目名称表头")
+    unit_header = exactly_one((c for c in cells if c.compact == "单位" and abs(c.y - project_header.y) <= small),
+                              "单位表头")
+    amount_header = exactly_one((c for c in cells if c.compact == "金额" and abs(c.y - project_header.y) <= small),
+                                "金额表头")
+    end = min((c.y for c in cells if c.y > project_header.y and c.compact.startswith(("执收单位(盖章)", "备注"))),
+              default=1)
+    items = []
+    for name in sorted((c for c in cells if project_header.y + small < c.y < end
+                        and project_header.x - 0.12 <= c.x < unit_header.x
+                        and re.search(r"[\u4e00-\u9fff]", c.text)), key=lambda c: c.y):
+        amounts = [Decimal(c.compact) for c in cells if abs(c.y - name.y) <= small
+                   and c.x >= amount_header.x - 0.03 and MONEY.fullmatch(c.compact)]
+        if amounts:  # Stamp text (e.g. 徐汇开票) can overlap the item area without an amount.
+            items.append((name.text.strip(), exactly_one(amounts, f"{name.text} 金额")))
+    if not items:
+        raise InvoiceError("未识别到任何收入项目")
+    total_label = exactly_one((c for c in cells if c.compact == "(小写)" and c.y < project_header.y), "小写金额标签")
+    gross = exactly_one((Decimal(c.compact.strip("¥")) for c in cells if abs(c.y - total_label.y) <= small
+                         and c.x > total_label.x and MONEY.fullmatch(c.compact.strip("¥"))), "小写金额")
+    if sum(amount for _, amount in items) != gross:
+        raise InvoiceError("收入项目金额与缴款书合计不符")
+    projects = ";".join(dict.fromkeys(f"*非税收入*{name}" for name, _ in items))
+    return [["", "false", number, issued, decimal_text(gross), "0", "0", decimal_text(gross), category, projects,
+             seller, "", f"非税收入{title.group(1)}", buyer, ""]]
+
+
+def parse_ticket(text, expected_number, category):
+    """Airline Electronic Ticket Receipt (e.g. Cathay Pacific): no VAT, the total fare is the gross amount."""
+    ticket = re.search(r"Ticket number\s*\n(?P<passenger>[^\n]+)\n(?P<number>[0-9]{3} ?[0-9]{10})\s*\n", text)
+    if not ticket:
+        raise InvoiceError("未能识别电子客票号码")
+    number = ticket["number"].replace(" ", "")
+    check_number(number, expected_number)
+    total = re.findall(r"Total Amount\s*:\s*([A-Z]{3})\s*([0-9]+(?:\.[0-9]{1,2})?)\s*\n", text)
+    if len(total) != 1:
+        raise InvoiceError(f"客票总金额应恰好识别到一个值，实际 {len(total)} 个")
+    currency, gross = total[0]
+    if currency != "CNY":
+        raise InvoiceError(f"仅支持人民币客票，实际币种 {currency}")
+    months = "|".join(MONTHS)
+    issue = re.search(rf"Issuing Airline and date[\s\S]*?:\s*(?P<airline>[A-Z][A-Z .&'-]*?)\s+"
+                      rf"(?P<day>[0-9]{{1,2}})(?P<month>{months})(?P<year>[0-9]{{2}})\b", text)
+    if not issue:
+        raise InvoiceError("未能识别出票航空公司和出票日期")
+    try:
+        issued = date(2000 + int(issue["year"]), MONTHS.index(issue["month"]) + 1, int(issue["day"])).isoformat()
+    except ValueError as error:
+        raise InvoiceError("出票日期无效") from error
+    gross = decimal_text(Decimal(gross))
+    return [["", "false", number, issued, gross, "0", "0", gross, category,
+             f"*运输服务*航空客票({ticket['passenger'].strip()})", issue["airline"].strip(), "", "航空电子客票", "", ""]]
 
 
 def decimal_text(value):
@@ -519,7 +717,7 @@ def read_csv(path, *, template=False):
     sequences = set()
     keys = set()
     for row in rows:
-        if len(row) != len(headers) or not all(row[:BUYER_COLUMNS]):
+        if len(row) != len(headers) or not all(v for i, v in enumerate(row[:BUYER_COLUMNS]) if i != 11):
             raise InvoiceError(f"{path} 有空字段或列数错误")
         if len(headers) == BUYER_COLUMNS:
             row.extend(("", ""))
@@ -652,7 +850,7 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: 
         try:
             match = FILENAME.fullmatch(normalize("NFC", path.name))
             if not match or not path.is_file() or path.is_symlink():
-                raise InvoiceError("需要普通 PDF 文件，命名为「费用类别_20位发票号码.pdf」")
+                raise InvoiceError("需要普通 PDF 文件，命名为「费用类别_发票号码.pdf」")
             if archived:
                 file_result.archive_filename = path.name
             category, number = match.group("category", "number")
