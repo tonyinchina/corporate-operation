@@ -209,6 +209,14 @@ def set_booked(database, uid, booked):
         return db.execute("UPDATE invoices SET booked = ? WHERE uid = ?", (booked, uid)).rowcount == 1
 
 
+def book_selected_invoices(database: Path, uids: set[str]) -> int:
+    with connect(database) as db:
+        return db.executemany(
+            "UPDATE invoices SET booked = 1 WHERE uid = ? AND booked = 0",
+            ((uid,) for uid in uids),
+        ).rowcount
+
+
 def save_invoice_edit(database: Path, uid: str, invoice_type: str, kind: str, category: str) -> bool:
     # Keep imported values intact for fingerprint checks and locating the original PDF.
     with connect(database) as db:

@@ -11,8 +11,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from .import_invoices import InvoiceError, atomic_text_writer
 from .invoice_db import (
-    INVOICE_TYPES, find_invoice, import_folder, initialize, list_invoice_categories, list_invoice_kinds, list_invoices,
-    save_invoice_edit, set_booked,
+    INVOICE_TYPES, book_selected_invoices, find_invoice, import_folder, initialize,
+    list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked,
 )
 from .recommend import load_category_history, recommend_category
 from .upload import (
@@ -45,6 +45,10 @@ def pagination_args() -> tuple[int, int]:
     if page_size is None or page_size not in PAGE_SIZES:
         abort(400, description="发票列表每页条数无效。")
     return page, page_size
+
+
+def last_page(total: int, page_size: int) -> int:
+    return max(1, (total + page_size - 1) // page_size)
 
 
 def validate_options(values: object) -> list[str]:
@@ -147,7 +151,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         tab_invoices = [invoice for invoice in invoices if invoice["invoice_type"] == invoice_type]
         matched = filtered_invoices(invoices, filters)
         match_total = len(matched)
-        page_count = max(1, (match_total + page_size - 1) // page_size)
+        page_count = last_page(match_total, page_size)
         page = min(page, page_count)
         filter_options = {
             field: sorted({invoice[field] for invoice in tab_invoices if invoice[field]})
@@ -295,6 +299,24 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             return error
         current_app.logger.warning("Invoice upload exceeds request limits")
         return render_dashboard(error="上传超出限制：每批最多 200 个文件，整个请求不能超过 100 MiB。"), 413
+
+    @invoices_blueprint.post("/invoices/book")
+    def book_invoices():
+        filters = filter_args()
+        page, page_size = pagination_args()
+        uids = set(request.form.getlist("invoice_uid"))
+        if not uids:
+            flash("请至少选择一张发票。", "booking")
+            return back_to_dashboard("invoice-list")
+        matched = filtered_invoices(list_invoices(database), filters)
+        offset = (min(page, last_page(len(matched), page_size)) - 1) * page_size
+        page_uids = {invoice["uid"] for invoice in matched[offset:offset + page_size]}
+        if not uids <= page_uids:
+            flash("选中的发票不在当前页，列表可能已更新，请重新选择。", "booking")
+            return back_to_dashboard("invoice-list")
+        count = book_selected_invoices(database, uids)
+        flash(f"已将 {count} 张发票标记为已入账。" if count else "选中的发票均已入账，无需修改。", "booking")
+        return back_to_dashboard("invoice-list")
 
     @invoices_blueprint.post("/invoices/<uid>/status")
     def change_status(uid):

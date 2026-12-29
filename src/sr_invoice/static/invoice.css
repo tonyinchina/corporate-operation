@@ -26,8 +26,9 @@ input[type="search"] { border-radius: 9999px; min-width: 248px; }
 .invoice-tabs a:hover { background: var(--pearl); }
 .invoice-tabs a[aria-current="page"] { border-color: var(--blue); background: var(--parchment); font-weight: 600; }
 .register-head { display: grid; gap: 17px; margin-bottom: 24px; }
-.filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; }
+.filters, .booking-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; }
 .filters label { min-width: 0; max-width: min(100%, 256px); }
+.booking-actions button:disabled { opacity: .55; cursor: not-allowed; }
 .page-size { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .pagination { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
 .table-wrap { overflow-x: auto; }

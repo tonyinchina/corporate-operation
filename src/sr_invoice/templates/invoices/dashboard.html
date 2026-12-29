@@ -40,7 +40,8 @@
     </div>
   </section>
   <div class="shell workspace">
-    {% for message in get_flashed_messages() %}
+    {% set messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages if category != 'booking' %}
     <p class="notice" role="status">{{ message }}</p>
     {% endfor %}
     {% if error and edit_uid is none %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
@@ -80,6 +81,9 @@
         <a href="{{ url_for('.dashboard', invoice_type=key, _anchor='invoice-list', **size_url_args) }}"{% if invoice_type == key %} aria-current="page"{% endif %}>{{ label }}发票</a>
         {% endfor %}
       </nav>
+      {% for category, message in messages if category == 'booking' %}
+      <p class="notice" role="status">{{ message }}</p>
+      {% endfor %}
       <div class="register-head">
         <div>
           <h2 id="invoice-heading">{{ invoice_types[invoice_type] }}发票列表</h2>
@@ -108,13 +112,21 @@
             </select>
           </label>
           <button type="submit" class="secondary">筛选</button>
-          {% if invoices %}<a class="secondary button-link" href="{{ url_for('.export', **filter_url_args) }}">导出 Excel</a>{% endif %}
         </form>
+        {% if invoices %}
+        <form id="invoice-booking-form" class="booking-actions" method="post" action="{{ url_for('.book_invoices', **row_url_args) }}">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <button type="button" class="secondary" id="select-page" hidden>全选</button>
+          <button type="submit" class="secondary">标记已入账</button>
+          <a class="secondary button-link" href="{{ url_for('.export', **filter_url_args) }}">导出 Excel</a>
+        </form>
+        {% endif %}
       </div>
       {% if invoices %}
       <div class="table-wrap" tabindex="0" role="region" aria-label="发票列表">
         <table>
           <thead><tr>
+            <th scope="col">选择</th>
             <th scope="col">发票号码</th><th scope="col">发票类别</th><th scope="col">发票类型</th><th scope="col">发票种类</th><th scope="col">开票日期</th><th scope="col">购买方</th><th scope="col">销售方</th>
             <th scope="col" class="amount">价税合计</th><th scope="col">状态</th><th scope="col">操作</th>
           </tr></thead>
@@ -123,6 +135,7 @@
           {% set editing = edit_uid == invoice.uid %}
           {% set row_anchor = 'invoice-' ~ invoice.uid %}
           <tr id="invoice-{{ invoice.uid }}">
+            <td><input type="checkbox" name="invoice_uid" value="{{ invoice.uid }}" form="invoice-booking-form" aria-label="选择发票 {{ invoice.number }}"></td>
             <th scope="row">
               <a class="invoice-number" href="{{ url_for('.original', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
               <details>
@@ -167,12 +180,12 @@
               </form>
               {% else %}
               <div class="invoice-actions">
+                {% if invoice.booked %}
                 <form method="post" action="{{ url_for('.change_status', uid=invoice.uid, **row_url_args) }}">
                   <input type="hidden" name="csrf" value="{{ session.csrf }}">
-                  <button class="secondary" type="submit" name="status" value="{{ 'pending' if invoice.booked else 'booked' }}">
-                    {{ '改为待入账' if invoice.booked else '标记已入账' }}
-                  </button>
+                  <button class="secondary" type="submit" name="status" value="pending">改为待入账</button>
                 </form>
+                {% endif %}
                 <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, _anchor=row_anchor, **row_url_args) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
               </div>
               {% endif %}

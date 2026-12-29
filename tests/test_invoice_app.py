@@ -300,6 +300,52 @@ class InvoiceAppTests(unittest.TestCase):
         )
         self.assertEqual(invoice_numbers(response.get_data(as_text=True)), list(range(111, 101, -1)))
 
+    def test_batch_booking_updates_only_selected_invoices_and_preserves_list_context(self):
+        csrf = self.login()
+        with connect(self.database) as db:
+            for number in range(1, 15):
+                insert_invoice(db, self.parsed_rows(b"", f"{number:020d}", "餐费"), "sales")
+        uids = {int(invoice["number"]): invoice["uid"] for invoice in list_invoices(self.database)}
+
+        page = self.client.get("/invoices?invoice_type=sales&status=pending&page=2&page_size=10")
+        html = page.get_data(as_text=True)
+        toolbar = re.search(r'<form id="invoice-booking-form"[^>]*action="([^"]+)"[^>]*>(.*?)</form>', html, re.S)
+        url = unescape(toolbar[1])
+        self.assertIn("全选", toolbar[2])
+        self.assertIn("标记已入账", toolbar[2])
+        self.assertIn("导出 Excel", toolbar[2])
+        self.assertEqual(html.count("标记已入账"), 1)
+        self.assertEqual(
+            re.findall(r'type="checkbox" name="invoice_uid" value="([^"]+)" form="invoice-booking-form"', html),
+            [uids[number] for number in (4, 3, 2, 1)],
+        )
+
+        response = self.client.post(url, data={"csrf": csrf, "invoice_uid": [uids[4], uids[2]]})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(urlsplit(response.location).fragment, "invoice-list")
+        self.assertEqual(parse_qs(urlsplit(response.location).query), {
+            "invoice_type": ["sales"], "status": ["pending"], "page": ["2"], "page_size": ["10"],
+        })
+        self.assertIn("已将 2 张发票标记为已入账", self.client.get(response.location).get_data(as_text=True))
+        single = self.client.post(url, data={"csrf": csrf, "invoice_uid": uids[1]}, follow_redirects=True)
+        self.assertIn("已将 1 张发票标记为已入账", single.get_data(as_text=True))
+        self.assertEqual({int(i["number"]) for i in list_invoices(self.database) if i["booked"]}, {1, 2, 4})
+
+    def test_batch_booking_rejects_empty_or_out_of_page_selection_without_changes(self):
+        csrf = self.login()
+        with connect(self.database) as db:
+            for direction, number in (("expense", self.number), ("sales", f"{2:020d}")):
+                insert_invoice(db, self.parsed_rows(b"", number, "餐费"), direction)
+        url = "/invoices/book?invoice_type=expense"
+        self.assertEqual(self.client.post(url, data={"invoice_uid": self.uid()}).status_code, 400)
+        for selected, message in (
+            ([], "请至少选择一张发票"),
+            ([self.uid(), self.uid(f"{2:020d}")], "选中的发票不在当前页"),
+        ):
+            response = self.client.post(url, data={"csrf": csrf, "invoice_uid": selected}, follow_redirects=True)
+            self.assertIn(message, response.get_data(as_text=True))
+            self.assertFalse(any(invoice["booked"] for invoice in list_invoices(self.database)))
+
     def test_same_invoice_in_both_categories_is_rejected_even_with_matching_hash(self):
         self.add_invoice()
         self.add_invoice("sales")
