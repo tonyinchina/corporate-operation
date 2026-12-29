@@ -1,11 +1,13 @@
 from collections import defaultdict
 from contextlib import contextmanager
 from decimal import Decimal
+import os
 from pathlib import Path
 import secrets
 import sqlite3
+from unicodedata import normalize
 
-from .import_invoices import BUYER_COLUMNS, ImportLog, InvoiceError, scan_invoices
+from .import_invoices import BUYER_COLUMNS, FILENAME, ImportLog, InvoiceError, scan_invoices
 
 
 INVOICE_TYPES = {"expense": "进项", "sales": "销项"}
@@ -217,12 +219,66 @@ def book_selected_invoices(database: Path, uids: set[str]) -> int:
         ).rowcount
 
 
-def save_invoice_edit(database: Path, uid: str, invoice_type: str, kind: str, category: str) -> bool:
-    # Keep imported values intact for fingerprint checks and locating the original PDF.
+def invoice_files(folder: Path, number: str) -> list[Path]:
+    try:
+        paths = sorted(folder.iterdir())
+    except FileNotFoundError:
+        return []
+    return [
+        path for path in paths
+        if path.is_file() and (match := FILENAME.fullmatch(normalize("NFC", path.name))) and match["number"] == number
+    ]
+
+
+def move_invoice_files(roots, number: str, source_type: str, target_type: str) -> list[tuple[Path, Path]]:
+    moved = []
+    try:
+        for root in dict.fromkeys(Path(root).resolve() for root in roots):
+            for source in invoice_files(root / source_type, number):
+                destination = root / target_type / source.name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(source, destination)
+                except FileExistsError as error:
+                    raise InvoiceError(f"目标目录已存在同名文件 {target_type}/{source.name}，未移动发票文件") from error
+                moved.append((source, destination))
+        for source, _ in moved:
+            source.unlink()
+    except BaseException:
+        restore_invoice_files(moved)
+        raise
+    return moved
+
+
+def restore_invoice_files(moved: list[tuple[Path, Path]]) -> None:
+    for source, destination in moved:
+        if not source.exists() and destination.exists():
+            os.link(destination, source)
+        destination.unlink(missing_ok=True)
+
+
+def save_invoice_edit(
+    database: Path, uid: str, invoice_type: str, kind: str, category: str, roots=(),
+) -> bool:
+    # Imported kind/category stay intact for fingerprint checks; the stored type follows the archived file location.
     with connect(database) as db:
-        return db.execute("""
-            INSERT INTO invoice_edits (number, invoice_type, kind, category)
-            SELECT number, ?, ?, ? FROM invoices WHERE uid = ?
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT number, invoice_type FROM invoices WHERE uid = ?", (uid,)).fetchone()
+        if row is None:
+            return False
+        number, current_type = row
+        db.execute("""
+            INSERT INTO invoice_edits (number, invoice_type, kind, category) VALUES (?, ?, ?, ?)
             ON CONFLICT(number) DO UPDATE SET invoice_type = excluded.invoice_type,
                 kind = excluded.kind, category = excluded.category
-        """, (invoice_type, kind, category, uid)).rowcount == 1
+        """, (number, invoice_type, kind, category))
+        if invoice_type == current_type:
+            return True
+        db.execute("UPDATE invoices SET invoice_type = ? WHERE number = ?", (invoice_type, number))
+        moved = move_invoice_files(roots, number, current_type, invoice_type)
+        try:
+            db.commit()
+        except BaseException:
+            restore_invoice_files(moved)
+            raise
+        return True

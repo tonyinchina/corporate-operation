@@ -230,6 +230,27 @@ def recognize_text(png):
     return cells
 
 
+def merge_label_fragments(cells, tolerance):
+    """Join party labels that some PDFs (e.g. JD Express) split per character: 名 / 称 / : and
+    统一社会信用代码 / / / 纳税人识别号 / :, together with the value that follows on the same line."""
+    merged = []
+    used = set()
+    for start in cells:
+        if id(start) in used or start.compact not in {"名", "统一社会信用代码"}:
+            continue
+        run = [start]
+        for cell in sorted((c for c in cells if abs(c.y - start.y) <= tolerance and c.x > start.x),
+                           key=lambda c: c.x):
+            if id(cell) in used or cell.x - run[-1].right > 0.015:
+                break
+            run.append(cell)
+        text = "".join(c.text for c in run)
+        if re.match(r"名\s*称\s*[:：]|统一社会信用代码/纳税人识别号[:：]", Cell(text, 0, 0, 0).compact):
+            used.update(id(c) for c in run)
+            merged.append(Cell(text, start.x, start.y, run[-1].right))
+    return [c for c in cells if id(c) not in used] + merged
+
+
 def buyer_fields(header_cells, tolerance):
     left = [c for c in header_cells if c.x < 0.5 and c.right <= 0.5]
 
@@ -314,7 +335,7 @@ def parse_cells(cells, scanned, expected_number: str | None, category):
         and c.compact in {"合", "合计"}
     ), "明细合计标签")
 
-    header_cells = [c for c in cells if c.y < project_header.y - small]
+    header_cells = merge_label_fragments([c for c in cells if c.y < project_header.y - small], small)
     invoice_number = exactly_one((
         match.group() for c in header_cells if c.x > 0.68
         for match in re.finditer(r"(?<![0-9])[0-9]{20}(?![0-9])", c.compact)

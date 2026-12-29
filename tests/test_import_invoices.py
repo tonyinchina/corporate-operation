@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 from src.sr_invoice import import_invoices as importer_module
 from src.sr_invoice.import_invoices import (
-    Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main, ocr_cells, read_csv, repair_rate,
+    Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main, merge_label_fragments,
+    ocr_cells, read_csv, repair_rate,
 )
 
 
@@ -59,6 +60,14 @@ class ImportTests(unittest.TestCase):
             Cell("统一社会信用代码/纳税人识别号：91310114 7442153036", 0.057, 0.22, 0.497),
         ]
         self.assertEqual(buyer_fields(ocr + seller, 0.009), ("购买公司", "913101147442153036"))
+        fragmented = merge_label_fragments([
+            Cell("名", 0.067, 0.251, 0.082), Cell("称", 0.091, 0.251, 0.105), Cell(":", 0.105, 0.253, 0.114),
+            Cell("购买公司", 0.121, 0.254, 0.279),
+            Cell("统一社会信用代码", 0.067, 0.324, 0.185), Cell("/", 0.185, 0.327, 0.194),
+            Cell("纳税人识别号", 0.194, 0.324, 0.283), Cell(":", 0.283, 0.327, 0.292),
+            Cell("913101147442153036", 0.294, 0.326, 0.436),
+        ], 0.009)
+        self.assertEqual(buyer_fields(fragmented + seller, 0.009), ("购买公司", "913101147442153036"))
 
     def test_ocr_cells_repair_detail_screenshot_labels_and_rates(self):
         cells = ocr_cells([

@@ -356,9 +356,22 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             return render_dashboard(
                 str(error), edit_uid=uid, edit_values=values, options=options, proposed_category=proposed_category,
             ), 422
-        if not save_invoice_edit(database, uid, values["invoice_type"], values["kind"], values["category"]):
+        try:
+            saved = save_invoice_edit(
+                database, uid, values["invoice_type"], values["kind"], values["category"], roots=(archive, folder),
+            )
+        except InvoiceError as error:
+            current_app.logger.warning("Invoice type edit rejected: %s", error)
+            return render_dashboard(str(error), edit_uid=uid, edit_values=values, options=options), 422
+        except OSError:
+            current_app.logger.exception("Cannot move archived invoice file for %s", uid)
+            return render_dashboard(
+                "无法移动归档发票文件，请检查目录权限或终端日志。", edit_uid=uid, edit_values=values, options=options,
+            ), 422
+        if not saved:
             abort(404, description="找不到该发票。")
-        flash("已保存发票分类。")
+        flash("已保存发票分类。" if values["invoice_type"] == invoice["invoice_type"]
+              else f"已保存发票分类，并将归档文件移至{INVOICE_TYPES[values['invoice_type']]}目录。")
         if values["invoice_type"] != invoice["invoice_type"]:
             invoice_type = values["invoice_type"]
             target_invoices = (item for item in list_invoices(database) if item["invoice_type"] == invoice_type)

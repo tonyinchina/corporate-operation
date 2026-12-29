@@ -482,8 +482,11 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual((invoice["invoice_type"], invoice["kind"], invoice["category"]),
                          ("sales", "数电票(专用发票)", "服务费"))
         self.assertEqual((invoice["uid"], invoice["booked"], invoice["buyer"]), (uid, 1, "测试购买方"))
+        moved = self.folder / "sales" / source.name
+        self.assertFalse(source.exists())
+        self.assertEqual(moved.read_bytes(), self.number.encode())
         with self.client.get(f"/invoices/{uid}/file") as original:
-            self.assertEqual(original.data, source.read_bytes())
+            self.assertEqual(original.data, moved.read_bytes())
         with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
             self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
             parse.assert_not_called()
@@ -515,6 +518,22 @@ class InvoiceAppTests(unittest.TestCase):
         invoice, = list_invoices(self.database)
         self.assertEqual((invoice["invoice_type"], invoice["kind"], invoice["category"]),
                          ("expense", "数电票", "餐费"))
+
+    def test_invoice_type_edit_keeps_file_and_data_when_target_file_exists(self):
+        source = self.add_invoice()
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.client.post("/import", data={"csrf": csrf})
+        blocker = self.folder / "sales" / source.name
+        blocker.write_bytes(b"other")
+        response = self.client.post(f"/invoices/{self.uid()}/edit", data={
+            "csrf": csrf, "invoice_type": "sales", "kind": "数电票", "category": "餐费",
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("目标目录已存在同名文件", response.get_data(as_text=True))
+        self.assertEqual((source.read_bytes(), blocker.read_bytes()), (self.number.encode(), b"other"))
+        invoice, = list_invoices(self.database)
+        self.assertEqual(invoice["invoice_type"], "expense")
 
     def upload(self, csrf, files):
         return self.client.post("/invoices/upload", data={
