@@ -1,0 +1,31 @@
+{% extends "equipment/layout.html" %}
+{% block title %}维修记录 · 企业运营管理系统{% endblock %}
+{% block page %}
+<header class="page-header"><h1>维修记录</h1></header>
+<form method="get" class="filters">
+  <label><span class="sr-only">维修状态</span>
+    <select name="status">
+      <option value="">全部状态</option>
+      {% for value in statuses %}<option{% if status == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="secondary">筛选</button>
+</form>
+<p class="muted">共 {{ repairs|length }} 条。新维修记录请在设备详情页登记。</p>
+<div class="table-wrap"><table>
+  <thead><tr>
+    <th scope="col">报修日期</th><th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">车牌号</th>
+    <th scope="col">使用部门</th><th scope="col">故障描述</th><th scope="col">处理方式</th><th scope="col">完成日期</th><th scope="col">状态</th>
+  </tr></thead>
+  <tbody>
+  {% for repair in repairs %}
+  <tr>
+    <td>{{ repair.reported_on }}</td>
+    <td><a href="{{ url_for('equipment.device_detail', device_id=repair.device_id, _anchor='repairs') }}">{{ repair.serial_no }}</a></td>
+    <td>{{ repair.model or '—' }}</td><td>{{ repair.plate_no or '—' }}</td><td>{{ repair.department or '—' }}</td>
+    <td>{{ repair.fault }}</td><td>{{ repair.action or '—' }}</td><td>{{ repair.completed_on or '—' }}</td><td>{{ repair.status }}</td>
+  </tr>
+  {% else %}<tr><td colspan="9" class="muted">暂无维修记录。</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

@@ -1,0 +1,30 @@
+.equipment { display: grid; gap: 24px; }
+.equipment .notice { margin: 0; }
+.equipment h2 { font-size: 24px; margin-bottom: 16px; }
+.notice-error { border-left-color: #c00; }
+.equipment-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.equipment-tabs a { padding: 8px 16px; border: 1px solid var(--hairline); border-radius: 9999px; background: var(--canvas); font-size: 14px; text-decoration: none; }
+.equipment-tabs a[aria-current="page"] { color: var(--canvas); background: var(--blue); border-color: var(--blue); }
+.page-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; }
+.page-header h1, .equipment > h1 { font-size: 40px; }
+a.primary, a.secondary { display: inline-block; text-decoration: none; }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.filters label { flex: 1 1 180px; }
+.filters .grow { flex: 3 1 280px; }
+.table-wrap { overflow-x: auto; background: var(--canvas); border: 1px solid var(--hairline); border-radius: 18px; }
+.card .table-wrap { border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 10px 12px; border-bottom: 1px solid var(--divider); text-align: left; vertical-align: top; }
+thead th { background: var(--pearl); font-weight: 600; white-space: nowrap; }
+tbody th { font-weight: 400; white-space: nowrap; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; align-items: end; margin-top: 16px; }
+.form-grid label, .wide { display: grid; gap: 6px; font-size: 14px; }
+.wide { margin-top: 16px; }
+textarea { width: 100%; padding: 8px 16px; font: inherit; color: inherit; border: 1px solid var(--hairline); border-radius: 8px; resize: vertical; }
+.actions { display: flex; align-items: center; gap: 16px; margin-top: 24px; }
+.inline-form { display: flex; align-items: center; gap: 8px; }
+.inline-form input:not([type="hidden"]) { min-height: 36px; padding: 4px 8px; }
+.details { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px 24px; }
+.details dt { color: var(--muted); font-size: 12px; }
+.details dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .inline-form { flex-wrap: wrap; } }

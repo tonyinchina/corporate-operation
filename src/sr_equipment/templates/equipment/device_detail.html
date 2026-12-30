@@ -1,0 +1,78 @@
+{% extends "equipment/layout.html" %}
+{% block title %}{{ device.serial_no }} · 企业运营管理系统{% endblock %}
+{% block page %}
+<header class="page-header">
+  <div>
+    <p class="eyebrow">{{ device.device_type or '设备' }} · {{ device.status }}</p>
+    <h1>{{ device.serial_no }}</h1>
+  </div>
+  <a class="secondary" href="{{ url_for('equipment.edit_device', device_id=device.id) }}">编辑台账</a>
+</header>
+
+<section class="card">
+  <h2>设备台账</h2>
+  <dl class="details">
+    {% for field, label in fields.items() if field != 'serial_no' %}
+    <div><dt>{{ label }}</dt><dd>{{ device[field] or '—' }}</dd></div>
+    {% endfor %}
+  </dl>
+</section>
+
+<section class="card" id="repairs">
+  <h2>维修记录</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">报修日期</th><th scope="col">故障描述</th><th scope="col">处理方式</th><th scope="col">状态</th><th scope="col">完成日期</th></tr></thead>
+    <tbody>
+    {% for repair in repairs %}
+    <tr>
+      <td>{{ repair.reported_on }}</td><td>{{ repair.fault }}</td><td>{{ repair.action or '—' }}</td><td>{{ repair.status }}</td>
+      <td>
+        {% if repair.completed_on %}{{ repair.completed_on }}{% else %}
+        <form method="post" action="{{ url_for('equipment.complete_repair_record', repair_id=repair.id) }}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <label><span class="sr-only">完成日期</span><input type="date" name="completed_on" value="{{ today }}" required></label>
+          <label><span class="sr-only">处理方式</span><input name="action" value="{{ repair.action }}" placeholder="处理方式"></label>
+          <button type="submit" class="secondary">标记完成</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% else %}<tr><td colspan="5" class="muted">暂无维修记录。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <form method="post" action="{{ url_for('equipment.add_repair_record', device_id=device.id) }}" class="form-grid">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <label>报修日期<input type="date" name="reported_on" value="{{ today }}" required></label>
+    <label>故障描述<input name="fault" maxlength="500" required></label>
+    <label>处理方式<input name="action" maxlength="200" placeholder="返厂维修 / 现场修复 / 更换 / 移机"></label>
+    <label>完成日期（未完成留空）<input type="date" name="completed_on"></label>
+    <button type="submit" class="primary">登记维修</button>
+  </form>
+</section>
+
+<section class="card" id="inspections">
+  <h2>巡检记录</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">季度</th><th scope="col">巡检日期</th><th scope="col">结果</th><th scope="col">问题描述</th><th scope="col">巡检人</th></tr></thead>
+    <tbody>
+    {% for inspection in inspections %}
+    <tr>
+      <td>{{ inspection.period }}</td><td>{{ inspection.inspected_on }}</td><td>{{ inspection.result }}</td>
+      <td>{{ inspection.findings or '—' }}</td><td>{{ inspection.inspector or '—' }}</td>
+    </tr>
+    {% else %}<tr><td colspan="5" class="muted">暂无巡检记录。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <form method="post" action="{{ url_for('equipment.add_inspection_record', device_id=device.id) }}" class="form-grid">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <label>巡检日期<input type="date" name="inspected_on" value="{{ today }}" required></label>
+    <label>所属季度<input name="period" value="{{ period }}" pattern="\d{4}-Q[1-4]" placeholder="2025-Q1" required></label>
+    <label>巡检结果
+      <select name="result">{% for value in results %}<option>{{ value }}</option>{% endfor %}</select>
+    </label>
+    <label>问题描述（异常必填）<input name="findings" maxlength="500"></label>
+    <label>巡检人<input name="inspector" maxlength="50"></label>
+    <button type="submit" class="primary">登记巡检</button>
+  </form>
+</section>
+{% endblock %}
