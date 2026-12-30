@@ -41,6 +41,7 @@ FILENAME = re.compile(rf"(?P<category>[^_]+)_(?P<number>{NUMBER_PATTERN})(?: ?\(
 NUMBER = re.compile(NUMBER_PATTERN)
 LEGACY_TITLE = re.compile(r"增值税电子(普通|专用)发票$")
 NONTAX_TITLE = re.compile(r"非税收入(.*缴款书)")
+ITINERARY_TITLE = "电子发票(航空运输电子客票行程单)"
 SPLIT_LABELS = ("金额", "税额", "单价", "数量", "价税合计(大写)")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 SCANNED_TITLE = re.compile(
@@ -183,7 +184,8 @@ def ticket_text(data):
 
 def native_template(cells):
     return any(
-        cell.compact == "项目名称" or LEGACY_TITLE.search(cell.compact) or NONTAX_TITLE.search(cell.compact)
+        cell.compact in {"项目名称", ITINERARY_TITLE}
+        or LEGACY_TITLE.search(cell.compact) or NONTAX_TITLE.search(cell.compact)
         for cell in cells
     )
 
@@ -486,10 +488,7 @@ def digital_fields(header_cells, scanned, expected_number, small):
                 seller_id[:i] + other + seller_id[i + 1:]
                 for i, char in enumerate(seller_id) for other in OCR_CONFUSABLE.get(char, "")
             }
-            valid = [code for code in fixes if valid_credit_code(code)]
-            if len(valid) != 1:
-                raise InvoiceError("扫描件的销售方统一社会信用代码校验失败")
-            seller_id = valid[0]
+            seller_id = exactly_one(filter(valid_credit_code, fixes), "扫描件的销售方统一社会信用代码（校验失败）")
     return invoice_number, issued, f"数电票({kind})", buyer, buyer_id, seller, seller_id
 
 
@@ -514,6 +513,8 @@ def legacy_fields(header_cells, seller_cells, title, expected_number, small):
 
 def parse_cells(cells, scanned, expected_number: str | None, category):
     small = 0.009
+    if not scanned and any(c.compact == ITINERARY_TITLE for c in cells):
+        return parse_itinerary(cells, expected_number, category, small)
     cells = normalize_headers(cells)
     if any(NONTAX_TITLE.search(c.compact) for c in cells):
         return parse_nontax(cells, expected_number, category, small)
@@ -681,6 +682,58 @@ def parse_nontax(cells, expected_number, category, small):
     projects = ";".join(dict.fromkeys(f"*非税收入*{name}" for name, _ in items))
     return [["", "false", number, issued, decimal_text(gross), "0", "0", decimal_text(gross), category, projects,
              seller, "", f"非税收入{title.group(1)}", buyer, ""]]
+
+
+def parse_itinerary(cells, expected_number, category, small):
+    def field(label):
+        return line_value(cells, label, small)
+
+    if field("国内国际标识") != "国内" or field("开票状态") != "正常":
+        raise InvoiceError("仅支持正常开票的国内航空行程单")
+    number = field("发票号码")
+    if not re.fullmatch(r"[0-9]{20}", number):
+        raise InvoiceError("航空行程单发票号码应为 20 位")
+    check_number(number, expected_number)
+    issued = date.fromisoformat(field("填开日期")).isoformat()
+    seller, buyer = field("填开单位"), field("购买方名称")
+    buyer_id = field("统一社会信用代码/纳税人识别号")
+    if not seller or not buyer or not re.fullmatch(r"[A-Z0-9]{15,20}", buyer_id):
+        raise InvoiceError("航空行程单填开单位或购买方信息无效")
+
+    header = exactly_one((c for c in cells if c.compact == "票价"), "票价表头")
+    labels = ("票价", "燃油附加费", "增值税税率", "民航发展基金", "其他税费", "合计")
+    # The rate and VAT headers share a span, but their values are separate.
+    columns = [exactly_one((c.x for c in cells if abs(c.y - header.y) <= small
+                            and c.compact.startswith(label)), label) for label in labels]
+    end = exactly_one((c.y for c in cells if c.compact.startswith("电子客票号码")), "电子客票号码标签")
+    values = sorted((c for c in cells if header.y + small < c.y < end - small and c.x >= header.x),
+                    key=lambda c: c.x)
+    groups = [[c.compact for c in values if left <= c.x < right]
+              for left, right in zip(columns, columns[1:] + [1.0])]
+    if [len(group) for group in groups] != [1, 1, 2, 1, 0, 1]:
+        raise InvoiceError("航空行程单费用栏缺失或含不支持的其他税费")
+
+    def money(text):
+        if not re.fullmatch(r"CNY[0-9]+(?:\.[0-9]{1,2})?", text):
+            raise InvoiceError("航空行程单人民币金额无效")
+        return Decimal(text[3:])
+
+    [fare], [fuel], [rate, vat], [fund], _, [total] = groups
+    if not re.fullmatch(r"[1-9][0-9]?%", rate):
+        raise InvoiceError("航空行程单增值税税率无效")
+    net = money(fare) + money(fuel)
+    tax, levy = money(vat), money(fund)
+    if abs(net * Decimal(rate[:-1]) / 100 - tax) > Decimal("0.01") or net + tax + levy != money(total):
+        raise InvoiceError("航空行程单金额、税率、税额或合计不符")
+
+    def row(amount, percent, tax_amount, project):
+        return ["", "false", number, issued, decimal_text(amount), percent, decimal_text(tax_amount),
+                decimal_text(amount + tax_amount), category, project, seller, "",
+                "数电票(航空运输电子客票行程单)", buyer, buyer_id]
+
+    rows = [row(levy, "0", ZERO, "*非税收入*民航发展基金")] if levy else []
+    rows.append(row(net, rate[:-1], tax, "*运输服务*航空客票"))
+    return rows
 
 
 def parse_ticket(text, expected_number, category):
@@ -852,10 +905,7 @@ def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog
         return import_locked(expense, template, output, cache_path, run_log=run_log)
 
 
-def scan_invoices(
-    expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False,
-    category_edits: dict[str, tuple[str, str]] | None = None,
-):
+def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False):
     updated_cache = cache.copy()
     pending = {}
     enriched = {}
@@ -885,9 +935,6 @@ def scan_invoices(
             file_result.invoice_number = number
             if not category.strip() or category.strip() != category:
                 raise InvoiceError("费用类别为空或前后有空格")
-            if category_edits and (edit := category_edits.get(number)) and category == edit[0]:
-                # The edited filename is a label; scan validation still uses the imported category.
-                category = edit[1]
             present_numbers.add(number)
             data = path.read_bytes()
             digest = sha256(data).hexdigest()

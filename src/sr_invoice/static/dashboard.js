@@ -47,6 +47,43 @@ if (monthInput.type !== 'month') {
   updatePicker();
 }
 
+// Keep the edited row at the same viewport position across edit/save/cancel reloads;
+// fragment scrolling after a POST redirect is unreliable in some browsers (e.g. Safari).
+const rowPositionKey = 'invoice-row-position';
+
+function rememberRowPosition(row) {
+  try {
+    sessionStorage.setItem(rowPositionKey, JSON.stringify({ id: row.id, top: row.getBoundingClientRect().top }));
+  } catch {}
+}
+
+document.querySelectorAll('tr[id^="invoice-"] a.button-link').forEach(link => {
+  link.addEventListener('click', () => rememberRowPosition(link.closest('tr')));
+});
+const editForm = document.getElementById('invoice-edit-form');
+if (editForm) {
+  editForm.addEventListener('submit', () => rememberRowPosition(editForm.closest('tr')));
+}
+
+function restoreRowPosition() {
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(rowPositionKey));
+    sessionStorage.removeItem(rowPositionKey);
+  } catch {}
+  const hashId = decodeURIComponent(location.hash.slice(1));
+  const row = (saved?.id && document.getElementById(saved.id)) || document.getElementById(hashId);
+  if (!row || !row.id.startsWith('invoice-') || row.id === 'invoice-list') return;
+  if (saved?.id === row.id && Number.isFinite(saved.top)) {
+    window.scrollTo(0, window.scrollY + row.getBoundingClientRect().top - saved.top);
+  } else {
+    row.scrollIntoView({ block: 'center' });
+  }
+}
+
+if (document.readyState === 'complete') restoreRowPosition();
+else window.addEventListener('load', restoreRowPosition, { once: true });
+
 const bookingForm = document.getElementById('invoice-booking-form');
 if (bookingForm) {
   const checkboxes = Array.from(bookingForm.elements).filter(input => input.name === 'invoice_uid');

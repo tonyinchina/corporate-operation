@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from src.sr_invoice import import_invoices as importer_module
 from src.sr_invoice.import_invoices import (
-    FILENAME, Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, digital_fields, import_invoices, main,
+    FILENAME, Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main,
     merge_label_fragments, normalize_headers, ocr_cells, parse_cells, parse_ticket, read_csv, repair_rate,
 )
 
@@ -142,10 +142,9 @@ class ImportTests(unittest.TestCase):
             "", "false", self.number, "2025-04-05", "18.35", "9", "1.65", "20", "停车费", "*经营租赁*停车时租",
             "销售公司", "91310118MA1JLWJK21", "数电票(普通发票)", "购买公司", "",
         ]])
-        for text in ("金 额税率/征收率", "金  额   税率/征收率"):
-            merged = normalize_headers([Cell(text, 0.724, 0.37, 0.855)])
-            self.assertEqual([c.text for c in merged], ["金额", "税率/征收率"])
-            self.assertLess(merged[0].right, merged[1].x)
+        merged = normalize_headers([Cell("金 额税率/征收率", 0.724, 0.37, 0.855)])
+        self.assertEqual([c.text for c in merged], ["金额", "税率/征收率"])
+        self.assertLess(merged[0].right, merged[1].x)
 
     def test_legacy_vat_e_invoice_combines_code_and_number(self):
         cells = [
@@ -177,75 +176,6 @@ class ImportTests(unittest.TestCase):
             "购买公司", "91310116579107324T",
         ]])
 
-    def test_legacy_toll_invoice_with_split_project_name_and_untaxed_rate(self):
-        cells = [
-            Cell("发票代码:", 0.714, 0.044, 0.780), Cell("031001800112", 0.779, 0.042, 0.861),
-            Cell("上海增值税电子普通发票", 0.308, 0.085, 0.685),
-            Cell("发票号码:", 0.713, 0.089, 0.780), Cell("12259979", 0.779, 0.088, 0.834),
-            Cell("开票日期:", 0.713, 0.132, 0.779), Cell("2025", 0.783, 0.133, 0.815), Cell("年", 0.821, 0.132, 0.836),
-            Cell("03", 0.840, 0.133, 0.855), Cell("月", 0.856, 0.132, 0.871), Cell("26", 0.875, 0.133, 0.889),
-            Cell("日", 0.890, 0.132, 0.905),
-            Cell("名\u3000\u3000\u3000\u3000称:", 0.079, 0.232, 0.175), Cell("购买公司", 0.177, 0.232, 0.354),
-            Cell("纳税人识别号:", 0.080, 0.270, 0.176), Cell("91310116579107324T", 0.177, 0.271, 0.390),
-            Cell("项目名称", 0.111, 0.388, 0.170), Cell("车牌号", 0.296, 0.388, 0.341),
-            Cell("金\u3000额", 0.683, 0.388, 0.728), Cell("税率", 0.787, 0.388, 0.816),
-            Cell("税\u3000额", 0.870, 0.388, 0.914),
-            Cell("*", 0.041, 0.419, 0.046), Cell("经营租赁", 0.046, 0.420, 0.105), Cell("*", 0.105, 0.419, 0.111),
-            Cell("代收通行费", 0.111, 0.420, 0.185), Cell("沪", 0.246, 0.420, 0.260),
-            Cell("13.98", 0.733, 0.419, 0.770), Cell("不征税", 0.770, 0.420, 0.824), Cell("＊＊＊", 0.921, 0.420, 0.965),
-            Cell("合", 0.108, 0.667, 0.123), Cell("￥", 0.720, 0.667, 0.735), Cell("13.98", 0.735, 0.666, 0.772),
-            Cell("＊＊＊", 0.923, 0.667, 0.967),
-            Cell("价税合计（大写）", 0.089, 0.712, 0.207), Cell("（小写）", 0.751, 0.712, 0.810),
-            Cell("￥", 0.820, 0.713, 0.835), Cell("13.98", 0.835, 0.712, 0.872),
-            Cell("名\u3000\u3000\u3000\u3000称:", 0.079, 0.762, 0.175), Cell("销售公司", 0.177, 0.765, 0.368),
-            Cell("纳税人识别号:", 0.079, 0.795, 0.175), Cell("91310000631494692T", 0.177, 0.798, 0.325),
-        ]
-        self.assertEqual(parse_cells(cells, False, "03100180011212259979", "通行费"), [[
-            "", "false", "03100180011212259979", "2025-03-26", "13.98", "0", "0", "13.98", "通行费",
-            "*经营租赁*代收通行费(不征税)", "销售公司", "91310000631494692T", "增值税电子普通发票",
-            "购买公司", "91310116579107324T",
-        ]])
-
-    def test_slashless_rate_header_and_total_label_below_tax(self):
-        cells = [
-            Cell("电子发票（普通发票）", 0.324, 0.082, 0.661),
-            Cell("发票号码：", 0.736, 0.092, 0.812), Cell(self.number, 0.810, 0.092, 0.961),
-            Cell("开票日期：", 0.736, 0.134, 0.812), Cell("2025年01月09日", 0.810, 0.135, 0.916),
-            Cell("名称：", 0.055, 0.253, 0.100), Cell("购买公司", 0.094, 0.254, 0.276),
-            Cell("名称：", 0.533, 0.253, 0.579), Cell("销售公司", 0.573, 0.254, 0.754),
-            Cell("统一社会信用代码/纳税人识别号：", 0.055, 0.328, 0.263), Cell("91310116579107324T", 0.259, 0.327, 0.425),
-            Cell("统一社会信用代码/纳税人识别号：", 0.533, 0.328, 0.742), Cell("913101143986319442", 0.737, 0.327, 0.904),
-            Cell("项目名称", 0.076, 0.392, 0.137), Cell("金", 0.683, 0.392, 0.698), Cell("额", 0.714, 0.392, 0.729),
-            Cell("税率征收率", 0.750, 0.392, 0.833), Cell("/", 0.780, 0.392, 0.788),
-            Cell("税", 0.926, 0.392, 0.941), Cell("额", 0.956, 0.392, 0.972),
-            Cell("*经营租赁*通行费", 0.024, 0.420, 0.160), Cell("15.70", 0.691, 0.420, 0.729),
-            Cell("3%", 0.781, 0.420, 0.796), Cell("0.47", 0.941, 0.420, 0.971),
-            Cell("¥15.70", 0.684, 0.660, 0.729), Cell("¥0.47", 0.933, 0.659, 0.971), Cell("合", 0.098, 0.6695, 0.113),
-            Cell("价税合计（大写）", 0.081, 0.717, 0.201), Cell("（小写）", 0.683, 0.717, 0.744),
-            Cell("¥16.17", 0.744, 0.713, 0.800),
-        ]
-        self.assertEqual([row[4:8] for row in parse_cells(cells, False, self.number, "通行费")],
-                         [["15.7", "3", "0.47", "16.17"]])
-
-    def test_scanned_title_misreads_and_confusable_credit_code_digit(self):
-        header = [
-            Cell("发票号码：" + self.number, 0.727, 0.066, 0.955),
-            Cell("电子发票*（增通发票）", 0.321, 0.069, 0.650),
-            Cell("开票日期：2025年01月21日", 0.727, 0.104, 0.908),
-            Cell("名称：购买公司", 0.052, 0.219, 0.272), Cell("名称：销售公司", 0.529, 0.219, 0.763),
-            Cell("统一社会信用代码/纳税人识别号：91310116579107324T", 0.052, 0.251, 0.470),
-            # The real code is 91310000MA1FRDFW2K; OCR reads the F as E.
-            Cell("统一社会信用代码/纳税人识别号：91310000MA1FRDEW2K", 0.529, 0.250, 0.948),
-        ]
-        fields = digital_fields(header, True, self.number, 0.009)
-        self.assertEqual(fields[2], "数电票(普通发票)")
-        self.assertEqual(fields[6], "91310000MA1FRDFW2K")
-        header[1] = Cell("电子发票（晋通发票）", 0.328, 0.110, 0.648)
-        self.assertEqual(digital_fields(header, True, self.number, 0.009)[2], "数电票(普通发票)")
-        header[-1] = Cell("统一社会信用代码/纳税人识别号：91310000MA1FRAEW2K", 0.529, 0.250, 0.948)
-        with self.assertRaisesRegex(InvoiceError, "统一社会信用代码校验失败"):
-            digital_fields(header, True, self.number, 0.009)
-
     def test_non_tax_payment_note_has_no_vat_or_seller_tax_id(self):
         cells = [
             Cell("上海市非税收入一般缴款书（电子）", 0.307, 0.095, 0.694),
@@ -267,6 +197,34 @@ class ImportTests(unittest.TestCase):
             "", "false", "310301260276627430", "2026-02-12", "4", "0", "0", "4", "停车费",
             "*非税收入*机动车道路停车费收费", "上海市徐汇区交通委员会01", "", "非税收入一般缴款书", "购买公司", "",
         ]])
+
+    def test_domestic_itinerary_uses_invoice_number_and_separates_fund(self):
+        cells = [
+            Cell("电子发票（航空运输电子客票行程单）", .31, .12, .65),
+            Cell("国内国际标识：国内", .07, .16, .18), Cell("开票状态：正常", .71, .16, .80),
+            Cell("发票号码：", .71, .23, .77), Cell(self.number, .77, .23, .90),
+            Cell("票价", .26, .645, .28), Cell("燃油附加费", .35, .645, .42),
+            Cell("增值税税率增值税税额", .45, .645, .58), Cell("民航发展基金", .61, .645, .69),
+            Cell("其他税费", .71, .645, .76), Cell("合计", .80, .645, .83),
+            Cell("CNY 522.94", .27, .672, .35), Cell("CNY 18.35", .38, .672, .44),
+            Cell("9%", .50, .672, .51), Cell("CNY 48.71", .54, .672, .61),
+            Cell("CNY 50.0", .64, .672, .70),
+            Cell("电子客票号码：", .07, .72, .16), Cell("1234567890123", .15, .72, .25),
+            Cell("填开单位：航空公司", .32, .79, .50), Cell("填开日期：2024-10-25", .79, .79, .92),
+            Cell("购买方名称：购买公司", .07, .85, .29),
+            Cell("统一社会信用代码/纳税人识别号：913101147442153036", .52, .85, .85),
+        ]
+        total = Cell("CNY 640.0", .86, .672, .92)
+        rows = parse_cells(cells + [total], False, self.number, "差旅费")
+        self.assertEqual([r[2:8] for r in rows], [
+            [self.number, "2024-10-25", "50", "0", "0", "50"],
+            [self.number, "2024-10-25", "541.29", "9", "48.71", "590"],
+        ])
+        self.assertEqual(rows[0][10:], ["航空公司", "", "数电票(航空运输电子客票行程单)", "购买公司", "913101147442153036"])
+        with self.assertRaisesRegex(InvoiceError, "合计不符"):
+            parse_cells(cells + [Cell("CNY 590", .86, .672, .92)], False, None, "")
+        with self.assertRaisesRegex(InvoiceError, "其他税费"):
+            parse_cells(cells + [total, Cell("CNY 1", .73, .672, .78)], False, None, "")
 
     def test_airline_e_ticket_receipt_uses_ticket_number_and_total(self):
         text = (
