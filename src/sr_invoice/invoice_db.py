@@ -5,12 +5,20 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
-from unicodedata import normalize
+from unicodedata import category as unicode_category, normalize
 
 from .import_invoices import BUYER_COLUMNS, FILENAME, ImportLog, InvoiceError, scan_invoices
 
 
 INVOICE_TYPES = {"expense": "进项", "sales": "销项"}
+
+
+def validate_category(category: str) -> str:
+    category = normalize("NFC", category.strip())
+    if (not category or len(category) > 40 or category.startswith(".")
+            or any(c in '_/\\:*?"<>|' or unicode_category(c).startswith("C") for c in category)):
+        raise InvoiceError("发票类别须为 1–40 个字符，不能以点开头或包含下划线、路径符号及控制字符")
+    return category
 
 
 @contextmanager
@@ -136,12 +144,19 @@ def import_folder(database, *roots, run_log: ImportLog, archive: Path):
         updated_cache = cache
         errors = []
         for root in roots:
+            category_edits = {
+                row["number"]: (row["edited_category"], row["original_category"])
+                for row in db.execute("""
+                    SELECT i.number, e.category AS edited_category, i.category AS original_category
+                    FROM invoices i JOIN invoice_edits e USING (number) WHERE e.category != i.category
+                """)
+            } if root == archive else None
             for invoice_type in INVOICE_TYPES:
                 folder = root / invoice_type
                 first_file = len(run_log.files)
                 found, enriched, updated_cache, present, rejected = scan_invoices(
                     folder, history, updated_cache, run_log=run_log, invoice_type=invoice_type,
-                    archived=root == archive,
+                    archived=root == archive, category_edits=category_edits,
                 )
                 errors.extend(f"{invoice_type}/{error}" for error in rejected)
                 conflicts = {
@@ -212,7 +227,10 @@ def list_invoices(database, *, uid=None):
 
 def find_invoice(database, uid):
     with connect(database) as db:
-        return db.execute("SELECT number, category, invoice_type FROM invoices WHERE uid = ?", (uid,)).fetchone()
+        return db.execute("""
+            SELECT i.number, COALESCE(e.category, i.category), i.invoice_type
+            FROM invoices i LEFT JOIN invoice_edits e USING (number) WHERE i.uid = ?
+        """, (uid,)).fetchone()
 
 
 def set_booked(database, uid, booked):
@@ -239,52 +257,81 @@ def invoice_files(folder: Path, number: str) -> list[Path]:
     ]
 
 
-def move_invoice_files(roots, number: str, source_type: str, target_type: str) -> list[tuple[Path, Path]]:
+def move_invoice_files(
+    roots, archive: Path, number: str, source_type: str, target_type: str, new_category: str | None,
+) -> list[tuple[Path, Path, bool]]:
     moved = []
     try:
         for root in dict.fromkeys(Path(root).resolve() for root in roots):
+            rename = root == archive and new_category is not None
+            if source_type == target_type and not rename:
+                continue
             for source in invoice_files(root / source_type, number):
-                destination = root / target_type / source.name
+                name = f"{new_category}_{source.name.partition('_')[2]}" if rename else source.name
+                destination = root / target_type / name
+                if source.parent == destination.parent and normalize("NFC", source.name) == normalize("NFC", name):
+                    continue
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     os.link(source, destination)
                 except FileExistsError as error:
-                    raise InvoiceError(f"目标目录已存在同名文件 {target_type}/{source.name}，未移动发票文件") from error
-                moved.append((source, destination))
-        for source, _ in moved:
-            source.unlink()
+                    # A case-insensitive filesystem can resolve both spellings to the same entry.
+                    if (source.parent == destination.parent
+                            and normalize("NFC", source.name).casefold() == normalize("NFC", name).casefold()
+                            and destination.exists() and source.samefile(destination)
+                            and not any(normalize("NFC", path.name) == normalize("NFC", name)
+                                        for path in source.parent.iterdir())):
+                        source.rename(destination)
+                        moved.append((source, destination, True))
+                        continue
+                    raise InvoiceError(f"目标目录已存在同名文件 {target_type}/{name}，未移动或重命名发票文件") from error
+                moved.append((source, destination, False))
+        for source, _, renamed_in_place in moved:
+            if not renamed_in_place:
+                source.unlink()
     except BaseException:
         restore_invoice_files(moved)
         raise
     return moved
 
 
-def restore_invoice_files(moved: list[tuple[Path, Path]]) -> None:
-    for source, destination in moved:
+def restore_invoice_files(moved: list[tuple[Path, Path, bool]]) -> None:
+    for source, destination, renamed_in_place in reversed(moved):
+        if renamed_in_place:
+            destination.rename(source)
+            continue
         if not source.exists() and destination.exists():
             os.link(destination, source)
         destination.unlink(missing_ok=True)
 
 
 def save_invoice_edit(
-    database: Path, uid: str, invoice_type: str, kind: str, category: str, roots=(),
+    database: Path, uid: str, invoice_type: str, kind: str, category: str, *, archive: Path, folder: Path,
 ) -> bool:
     # Imported kind/category stay intact for fingerprint checks; the stored type follows the archived file location.
     with connect(database) as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT number, invoice_type FROM invoices WHERE uid = ?", (uid,)).fetchone()
+        row = db.execute("""
+            SELECT i.number, i.invoice_type, COALESCE(e.category, i.category)
+            FROM invoices i LEFT JOIN invoice_edits e USING (number) WHERE i.uid = ?
+        """, (uid,)).fetchone()
         if row is None:
             return False
-        number, current_type = row
+        number, current_type, current_category = row
+        new_category = validate_category(category) if category != current_category else None
+        if new_category is not None:
+            category = new_category
         db.execute("""
             INSERT INTO invoice_edits (number, invoice_type, kind, category) VALUES (?, ?, ?, ?)
             ON CONFLICT(number) DO UPDATE SET invoice_type = excluded.invoice_type,
                 kind = excluded.kind, category = excluded.category
         """, (number, invoice_type, kind, category))
-        if invoice_type == current_type:
+        if invoice_type == current_type and new_category is None:
             return True
-        db.execute("UPDATE invoices SET invoice_type = ? WHERE number = ?", (invoice_type, number))
-        moved = move_invoice_files(roots, number, current_type, invoice_type)
+        if invoice_type != current_type:
+            db.execute("UPDATE invoices SET invoice_type = ? WHERE number = ?", (invoice_type, number))
+        archive = archive.resolve()
+        moved = move_invoice_files((archive, folder), archive, number, current_type, invoice_type, new_category)
         try:
             db.commit()
         except BaseException:

@@ -502,11 +502,13 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(rows[0][-2:], ("购买方名称", "购买方纳税人识别号"))
         self.assertEqual(rows[1][-2:], ("测试购买方", "913101147442153036"))
 
-    def test_list_shows_tax_ids_and_edits_classification_without_changing_original(self):
+    def test_list_shows_tax_ids_and_edits_classification(self):
         source = self.add_invoice()
         csrf = self.login()
         with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
             self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+        archived = self.archive / "expense" / source.name
+        archived.write_bytes(source.read_bytes())
         uid = self.uid()
         edit_url = f"/invoices/{uid}/edit"
         filters = "?q=测试销售方&status=booked&invoice_type=expense"
@@ -537,6 +539,7 @@ class InvoiceAppTests(unittest.TestCase):
         for selected in ("服务费", "sales", "数电票(专用发票)"):
             self.assertIn(f'<option value="{selected}" selected>', added_page)
         self.assertEqual(list_invoices(self.database)[0]["category"], "餐费")
+        self.assertTrue(archived.is_file())
         response = self.client.post(edit_url + filters, data={
             **fields, "action": "save", "category": "服务费", "buyer": "不应修改",
         })
@@ -554,6 +557,9 @@ class InvoiceAppTests(unittest.TestCase):
         moved = self.folder / "sales" / source.name
         self.assertFalse(source.exists())
         self.assertEqual(moved.read_bytes(), self.number.encode())
+        self.assertFalse(archived.exists())
+        renamed = self.archive / "sales" / f"服务费_{self.number}.pdf"
+        self.assertEqual(renamed.read_bytes(), self.number.encode())
         with self.client.get(f"/invoices/{uid}/file") as original:
             self.assertEqual(original.data, moved.read_bytes())
         with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
@@ -563,6 +569,40 @@ class InvoiceAppTests(unittest.TestCase):
             rows = list(load_workbook(BytesIO(exported.data)).active.values)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][:5], (uid, self.number, "销项", "数电票(专用发票)", "服务费"))
+
+    def test_category_only_edit_renames_archive_but_keeps_scanned_source(self):
+        source = self.add_invoice()
+        archived = self.archive / "expense" / source.name
+        archived.write_bytes(source.read_bytes())
+        csrf = self.login()
+        with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+        uid = self.uid()
+        url = f"/invoices/{uid}/edit"
+        fields = {"csrf": csrf, "invoice_type": "expense", "kind": "数电票", "category": "服务费"}
+        self.assertEqual(self.client.post(url, data={
+            **fields, "action": "add_category", "new_category": "服务费",
+        }).status_code, 200)
+
+        renamed = archived.with_name(f"服务费_{self.number}.pdf")
+        renamed.write_bytes(b"other")
+        response = self.client.post(url, data=fields)
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("目标目录已存在同名文件", response.get_data(as_text=True))
+        self.assertEqual(list_invoices(self.database)[0]["category"], "餐费")
+        self.assertEqual((archived.read_bytes(), renamed.read_bytes()), (source.read_bytes(), b"other"))
+
+        renamed.unlink()
+        self.assertEqual(self.client.post(url, data=fields).status_code, 303)
+        self.assertEqual(list_invoices(self.database)[0]["category"], "服务费")
+        self.assertFalse(archived.exists())
+        self.assertEqual(source.read_bytes(), self.number.encode())
+        self.assertEqual(renamed.read_bytes(), source.read_bytes())
+        with self.client.get(f"/invoices/{uid}/file") as original:
+            self.assertEqual(original.data, renamed.read_bytes())
+        with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
+            self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
+            parse.assert_not_called()
 
     def test_invalid_invoice_edits_keep_the_form_open_and_do_not_save(self):
         self.add_invoice()
@@ -588,11 +628,27 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual((invoice["invoice_type"], invoice["kind"], invoice["category"]),
                          ("expense", "数电票", "餐费"))
 
+    def test_archive_category_can_change_only_in_letter_case(self):
+        source = self.archive / "expense" / f"Taxi_{self.number}.pdf"
+        source.write_bytes(b"pdf")
+        with connect(self.database) as db:
+            insert_invoice(db, self.parsed_rows(b"pdf", self.number, "Taxi"), "expense")
+        csrf = self.login()
+        url = f"/invoices/{self.uid()}/edit"
+        fields = {"csrf": csrf, "invoice_type": "expense", "kind": "数电票", "category": "taxi"}
+        self.assertEqual(self.client.post(url, data={
+            **fields, "action": "add_category", "new_category": "taxi",
+        }).status_code, 200)
+        self.assertEqual(self.client.post(url, data=fields).status_code, 303)
+        self.assertEqual([path.name for path in source.parent.iterdir()], [f"taxi_{self.number}.pdf"])
+
     def test_invoice_type_edit_keeps_file_and_data_when_target_file_exists(self):
         source = self.add_invoice()
         csrf = self.login()
         with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
             self.client.post("/import", data={"csrf": csrf})
+        archived = self.archive / "expense" / source.name
+        archived.write_bytes(source.read_bytes())
         blocker = self.folder / "sales" / source.name
         blocker.write_bytes(b"other")
         response = self.client.post(f"/invoices/{self.uid()}/edit", data={
@@ -601,6 +657,8 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("目标目录已存在同名文件", response.get_data(as_text=True))
         self.assertEqual((source.read_bytes(), blocker.read_bytes()), (self.number.encode(), b"other"))
+        self.assertEqual(archived.read_bytes(), source.read_bytes())
+        self.assertFalse((self.archive / "sales" / source.name).exists())
         invoice, = list_invoices(self.database)
         self.assertEqual(invoice["invoice_type"], "expense")
 

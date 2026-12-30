@@ -15,11 +15,12 @@ from .import_invoices import BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceEr
 from .invoice_db import (
     INVOICE_TYPES, find_invoice, import_folder, initialize,
     list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked, set_selected_booked,
+    validate_category,
 )
 from .recommend import load_category_history, recommend_category
 from .upload import (
     allowed_import_extensions, allowed_import_file, confirm_upload, discard_draft,
-    list_local_drafts, load_draft, prepare_upload, validate_category,
+    list_local_drafts, load_draft, prepare_upload,
 )
 
 
@@ -416,15 +417,17 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
             ), 422
         try:
             saved = save_invoice_edit(
-                database, uid, values["invoice_type"], values["kind"], values["category"], roots=(archive, folder),
+                database, uid, values["invoice_type"], values["kind"], values["category"],
+                archive=archive, folder=folder,
             )
         except InvoiceError as error:
-            current_app.logger.warning("Invoice type edit rejected: %s", error)
+            current_app.logger.warning("Invoice archive edit rejected: %s", error)
             return render_dashboard(str(error), edit_uid=uid, edit_values=values, options=options), 422
         except OSError:
-            current_app.logger.exception("Cannot move archived invoice file for %s", uid)
+            current_app.logger.exception("Cannot update archived invoice file for %s", uid)
             return render_dashboard(
-                "无法移动归档发票文件，请检查目录权限或终端日志。", edit_uid=uid, edit_values=values, options=options,
+                "无法移动或重命名归档发票文件，请检查目录权限或终端日志。",
+                edit_uid=uid, edit_values=values, options=options,
             ), 422
         if not saved:
             abort(404, description="找不到该发票。")

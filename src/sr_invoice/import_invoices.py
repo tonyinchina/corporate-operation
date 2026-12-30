@@ -852,7 +852,10 @@ def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog
         return import_locked(expense, template, output, cache_path, run_log=run_log)
 
 
-def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False):
+def scan_invoices(
+    expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False,
+    category_edits: dict[str, tuple[str, str]] | None = None,
+):
     updated_cache = cache.copy()
     pending = {}
     enriched = {}
@@ -882,6 +885,9 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: 
             file_result.invoice_number = number
             if not category.strip() or category.strip() != category:
                 raise InvoiceError("费用类别为空或前后有空格")
+            if category_edits and (edit := category_edits.get(number)) and category == edit[0]:
+                # The edited filename is a label; scan validation still uses the imported category.
+                category = edit[1]
             present_numbers.add(number)
             data = path.read_bytes()
             digest = sha256(data).hexdigest()

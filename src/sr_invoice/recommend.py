@@ -4,8 +4,7 @@ import re
 from unicodedata import normalize
 
 from .import_invoices import FILENAME, InvoiceError
-from .invoice_db import connect
-from .upload import validate_category
+from .invoice_db import connect, validate_category
 
 
 SUBJECT = re.compile(r"\*(?P<classification>[^*]+)\*(?P<name>.+)")

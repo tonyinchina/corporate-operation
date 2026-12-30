@@ -7,7 +7,7 @@ from pathlib import Path
 from shutil import rmtree
 from stat import S_ISDIR, S_ISREG
 from time import time
-from unicodedata import category as unicode_category, normalize
+from unicodedata import normalize
 from uuid import UUID, uuid4
 
 import pymupdf
@@ -16,7 +16,7 @@ from werkzeug.datastructures import FileStorage
 from .import_invoices import (
     BUYER_COLUMNS, FILENAME, HEADERS, ImportLog, InvoiceError, atomic_text_writer, fingerprint, parse_invoice,
 )
-from .invoice_db import INVOICE_TYPES, connect, initialize, insert_invoice, load_history
+from .invoice_db import INVOICE_TYPES, connect, initialize, insert_invoice, load_history, validate_category
 
 
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024
@@ -78,14 +78,6 @@ def validate_classification(invoice_type, category):
     if invoice_type not in INVOICE_TYPES:
         raise InvoiceError("请选择有效的发票类型")
     return validate_category(category)
-
-
-def validate_category(category: str) -> str:
-    category = normalize("NFC", category.strip())
-    if (not category or len(category) > 40 or category.startswith(".")
-            or any(c in '_/\\:*?"<>|' or unicode_category(c).startswith("C") for c in category)):
-        raise InvoiceError("发票类别须为 1–40 个字符，不能以点开头或包含下划线、路径符号及控制字符")
-    return category
 
 
 def discard_draft(draft):
