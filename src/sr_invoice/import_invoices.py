@@ -41,6 +41,7 @@ FILENAME = re.compile(rf"(?P<category>[^_]+)_(?P<number>{NUMBER_PATTERN})(?: ?\(
 NUMBER = re.compile(NUMBER_PATTERN)
 LEGACY_TITLE = re.compile(r"增值税电子(普通|专用)发票$")
 NONTAX_TITLE = re.compile(r"非税收入(.*缴款书)")
+AGENCY_RECEIPT = re.compile(r"^RECEIPT\s*$[\s\S]*^Receipt No\.\s*$[\s\S]*This is NOT a tax invoice", re.M)
 ITINERARY_TITLE = "电子发票(航空运输电子客票行程单)"
 SPLIT_LABELS = ("金额", "税额", "单价", "数量", "价税合计(大写)")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -174,12 +175,18 @@ def open_page(data):
         yield document[0]
 
 
-def ticket_text(data):
-    """Return the full text of an airline e-ticket receipt (multi-page), or None for other documents."""
+def text_document(data):
+    """Classify text-layer documents without an invoice table: ("ticket", text) for airline e-ticket
+    receipts (multi-page), ("receipt", text) for travel-agency receipts, or None for other documents."""
     with open_document(data) as document:
-        if document.needs_pass or not len(document) or "Electronic Ticket Receipt" not in document[0].get_text():
+        if document.needs_pass or not len(document):
             return None
-        return "\n".join(page.get_text() for page in document)
+        first = document[0].get_text()
+        if "electronic ticket receipt" in first.lower():
+            return "ticket", "\n".join(page.get_text() for page in document)
+        if len(document) == 1 and AGENCY_RECEIPT.search(first):
+            return "receipt", first
+    return None
 
 
 def native_template(cells):
@@ -384,9 +391,11 @@ def buyer_fields(header_cells, tolerance, party="购买方"):
 
 
 def parse_invoice(data, expected_number: str | None, category):
-    text = ticket_text(data)
-    if text is not None:
-        return parse_ticket(text, expected_number, category)
+    document = text_document(data)
+    if document is not None:
+        kind, text = document
+        parser = parse_ticket if kind == "ticket" else parse_agency_receipt
+        return parser(text, expected_number, category)
     cells, scanned = read_cells(data)
     if not (scanned and is_detail_screenshot(cells)):
         return parse_cells(cells, scanned, expected_number, category)
@@ -737,10 +746,20 @@ def parse_itinerary(cells, expected_number, category, small):
 
 
 def parse_ticket(text, expected_number, category):
-    """Airline Electronic Ticket Receipt (e.g. Cathay Pacific): no VAT, the total fare is the gross amount."""
-    ticket = re.search(r"Ticket number\s*\n(?P<passenger>[^\n]+)\n(?P<number>[0-9]{3} ?[0-9]{10})\s*\n", text)
+    """Airline Electronic Ticket Receipt (e.g. Cathay Pacific): no VAT, the total fare is the gross amount.
+
+    Two layouts are supported: the older one puts labels and values on separate lines
+    ("Ticket number\\nPassenger\\nnumber", "Issuing Airline and date … : AIRLINE 14Dec24"); the newer
+    one uses "Label: value" lines ("Ticket number: 160 …", "Date: 02Jul2026", "Issuing Airline: …")."""
+    months = "|".join(MONTHS)
+    ticket = (re.search(r"Ticket number\s*\n(?P<passenger>[^\n]+)\n(?P<number>[0-9]{3} ?[0-9]{10})\s*\n", text)
+              or re.search(r"^Ticket number:[ \t]*(?P<number>[0-9]{3} ?[0-9]{10})[ \t]*$", text, re.M))
     if not ticket:
         raise InvoiceError("未能识别电子客票号码")
+    passenger = (ticket.groupdict().get("passenger")
+                 or next(iter(re.findall(r"^Passenger:[ \t]*(\S[^\n]*?)[ \t]*$", text, re.M)), ""))
+    if not passenger:
+        raise InvoiceError("未能识别乘客姓名")
     number = ticket["number"].replace(" ", "")
     check_number(number, expected_number)
     total = re.findall(r"Total Amount\s*:\s*([A-Z]{3})\s*([0-9]+(?:\.[0-9]{1,2})?)\s*\n", text)
@@ -749,18 +768,65 @@ def parse_ticket(text, expected_number, category):
     currency, gross = total[0]
     if currency != "CNY":
         raise InvoiceError(f"仅支持人民币客票，实际币种 {currency}")
-    months = "|".join(MONTHS)
     issue = re.search(rf"Issuing Airline and date[\s\S]*?:\s*(?P<airline>[A-Z][A-Z .&'-]*?)\s+"
                       rf"(?P<day>[0-9]{{1,2}})(?P<month>{months})(?P<year>[0-9]{{2}})\b", text)
-    if not issue:
-        raise InvoiceError("未能识别出票航空公司和出票日期")
+    if issue:
+        airline, year = issue["airline"], 2000 + int(issue["year"])
+    else:
+        airline = re.search(r"^Issuing Airline:[ \t]*([A-Z][A-Z .&'-]*?)[ \t]*$", text, re.M)
+        issue = re.search(rf"^Date:[ \t]*(?P<day>[0-9]{{1,2}})(?P<month>{months})(?P<year>[0-9]{{4}})[ \t]*$",
+                          text, re.M)
+        if not airline or not issue:
+            raise InvoiceError("未能识别出票航空公司和出票日期")
+        airline, year = airline[1], int(issue["year"])
+        # The newer layout itemises the fare, taxes and carrier fees; they must add up to the total.
+        details = re.search(r"^Fare:[ \t]*\n([\s\S]*?)^Total Amount:", text, re.M)
+        if not details:
+            raise InvoiceError("未能识别客票票价明细")
+        parts = re.findall(r"^([A-Z]{3})[ \t]+([0-9]+(?:\.[0-9]{1,2})?)\b", details[1], re.M)
+        if not parts or any(c != currency for c, _ in parts) or sum(Decimal(v) for _, v in parts) != Decimal(gross):
+            raise InvoiceError("客票票价、税费与总金额不符")
     try:
-        issued = date(2000 + int(issue["year"]), MONTHS.index(issue["month"]) + 1, int(issue["day"])).isoformat()
+        issued = date(year, MONTHS.index(issue["month"]) + 1, int(issue["day"])).isoformat()
     except ValueError as error:
         raise InvoiceError("出票日期无效") from error
     gross = decimal_text(Decimal(gross))
     return [["", "false", number, issued, gross, "0", "0", gross, category,
-             f"*运输服务*航空客票({ticket['passenger'].strip()})", issue["airline"].strip(), "", "航空电子客票", "", ""]]
+             f"*运输服务*航空客票({passenger.strip()})", airline.strip(), "", "航空电子客票", "", ""]]
+
+
+def parse_agency_receipt(text, expected_number, category):
+    """Travel-agency hotel receipt (e.g. Fliggy overseas booking issued by Air Masters Travel Limited).
+
+    It is not a tax invoice: the receipt number is the document number, the amount is the total paid
+    in CNY, and VAT is zero."""
+    def field(label, pattern=r"[^\n]+"):
+        match = re.search(rf"^{label}[ \t]*:?[ \t]*\n?[ \t]*({pattern})[ \t]*$", text, re.M)
+        return match[1].strip() if match else ""
+
+    seller = text.lstrip().split("\n", 1)[0].strip()
+    number = field(r"Receipt No\.", r"[0-9]+")
+    if not seller or not NUMBER.fullmatch(number) or len(number) != 13:
+        raise InvoiceError("境外收据的开具方或 13 位收据号码无效")
+    check_number(number, expected_number)
+    try:
+        issued = date.fromisoformat(field("Receipt Date", r"[0-9]{4}-[0-9]{2}-[0-9]{2}")).isoformat()
+    except ValueError as error:
+        raise InvoiceError("境外收据日期无效") from error
+    buyer = field("Bill To")
+    hotel = field("Hotel Name")
+    if not buyer or not hotel:
+        raise InvoiceError("境外收据缺少付款方或酒店名称（目前仅支持酒店住宿收据）")
+    if "Amount (CNY)" not in text:
+        raise InvoiceError("境外收据仅支持人民币金额")
+    money = r"¥[ \t]*([0-9]+(?:\.[0-9]{1,2})?)"
+    total = re.findall(rf"^Total Paid[ \t]*\n[ \t]*{money}[ \t]*$", text, re.M)
+    items = re.findall(rf"^{money}[ \t]*$", text.split("Total Paid", 1)[0], re.M)
+    if len(total) != 1 or not items or sum(Decimal(v) for v in items) != Decimal(total[0]):
+        raise InvoiceError("境外收据明细金额与实付合计不符")
+    gross = decimal_text(Decimal(total[0]))
+    return [["", "false", number, issued, gross, "0", "0", gross, category,
+             f"*住宿服务*住宿费({hotel})", seller, "", "境外收据", buyer, ""]]
 
 
 def decimal_text(value):

@@ -11,6 +11,7 @@ from waitress import serve
 from src.sr_invoice.import_invoices import ARCHIVE_ROOT, DATABASE, INVOICE_ROOT, ROOT, InvoiceError, load_env_file
 from src.sr_invoice.upload import MAX_FILES, MAX_UPLOAD_SIZE
 from src.sr_invoice.views import create_blueprint
+from src.sr_equipment.views import create_blueprint as create_equipment_blueprint
 
 
 ADMIN_USERNAME = "admin"
@@ -19,6 +20,7 @@ ADMIN_USERNAME = "admin"
 def create_app(
     database: Path, folder: Path, admin_password: str, *,
     archive: Path | None = None, selection_cache: Path = ROOT / "cache/invoice_selection.json",
+    equipment_database: Path | None = None,
 ) -> Flask:
     if not admin_password.strip():
         raise ValueError("管理员密码不能为空")
@@ -32,6 +34,7 @@ def create_app(
         MAX_CONTENT_LENGTH=16 * 1024,
     )
     app.register_blueprint(create_blueprint(database, folder, archive or database.parent / "invoices", selection_cache))
+    app.register_blueprint(create_equipment_blueprint(equipment_database or database.parent / "equipment.sqlite3"))
 
     @app.before_request
     def protect_routes():

@@ -11,7 +11,8 @@ from unittest.mock import patch
 from src.sr_invoice import import_invoices as importer_module
 from src.sr_invoice.import_invoices import (
     FILENAME, Cell, HEADERS, InvoiceError, buyer_fields, consensus_rows, import_invoices, main,
-    merge_label_fragments, normalize_headers, ocr_cells, parse_cells, parse_ticket, read_csv, repair_rate,
+    merge_label_fragments, normalize_headers, ocr_cells, parse_agency_receipt, parse_cells, parse_ticket, read_csv,
+    repair_rate,
 )
 
 
@@ -239,6 +240,35 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(FILENAME.fullmatch("差旅费_1602397857158.pdf")["number"], "1602397857158")
         with self.assertRaisesRegex(InvoiceError, "仅支持人民币"):
             parse_ticket(text.replace("CNY 1230", "HKD 1230"), None, "")
+
+    def test_airline_ticket_receipt_with_inline_labels_checks_fare_breakdown(self):
+        text = (
+            "Issuing office:\nCATHAY PACIFIC AIRWAYS LTD\nDate: 02Jul2026\nPassenger: Shen Xin Mr\n"
+            "Ticket number: 160 2133653444\n_\nELECTRONIC TICKET RECEIPT\n"
+            "Fare:\nCNY 650\nTaxes/Fees/Charges:\nCNY 90 CN\nCNY 587 YR\nTotal Amount:\nCNY 1327\n"
+            "Issuing Airline: CATHAY PACIFIC\n"
+        )
+        self.assertEqual(parse_ticket(text, "1602133653444", "差旅费"), [[
+            "", "false", "1602133653444", "2026-07-02", "1327", "0", "0", "1327", "差旅费",
+            "*运输服务*航空客票(Shen Xin Mr)", "CATHAY PACIFIC", "", "航空电子客票", "", "",
+        ]])
+        with self.assertRaisesRegex(InvoiceError, "与总金额不符"):
+            parse_ticket(text.replace("CNY 587 YR", "CNY 588 YR"), None, "")
+
+    def test_agency_hotel_receipt_uses_receipt_number_and_total_paid(self):
+        text = (
+            "Air Masters Travel Limited\nHONG KONG\nRECEIPT\nBill To:\n上海翀讯信息科技有限公司\n"
+            "Receipt No.\n1164482028580\nReceipt Date\n2026-12-30\nOrder ID 3317031877019062467\n"
+            "Description\nAmount (CNY)\nHotel Name: Lisboeta Macau\n¥ 3635.49\nTotal Paid\n¥ 3635.49\n"
+            "5. This is NOT a tax invoice.\n"
+        )
+        self.assertEqual(parse_agency_receipt(text, "1164482028580", "差旅费"), [[
+            "", "false", "1164482028580", "2026-12-30", "3635.49", "0", "0", "3635.49", "差旅费",
+            "*住宿服务*住宿费(Lisboeta Macau)", "Air Masters Travel Limited", "", "境外收据",
+            "上海翀讯信息科技有限公司", "",
+        ]])
+        with self.assertRaisesRegex(InvoiceError, "与实付合计不符"):
+            parse_agency_receipt(text.replace("Total Paid\n¥ 3635.49", "Total Paid\n¥ 3635.50"), None, "")
 
     def test_legacy_csv_gets_buyer_fields_without_renumbering(self):
         self.add_pdf(b"existing")
