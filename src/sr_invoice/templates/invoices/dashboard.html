@@ -48,7 +48,7 @@
     {% if local_batches %}
     <section class="card upload-card" aria-labelledby="local-import-heading">
       <h2 id="local-import-heading">待确认导入</h2>
-      <p class="muted">请逐张确认发票类型和发票类别。确认后按标准文件名归档，原文件不变。</p>
+      <p class="muted">请逐张确认发票类型和发票类别。确认后按开票年份归档，原文件不变。</p>
       <ul>
         {% for batch, kind, count in local_batches %}
         <li><a href="{{ url_for('.review', batch=batch) }}">确认{{ invoice_types[kind] }}批次 {{ batch }}</a> · {{ count }} 个文件</li>

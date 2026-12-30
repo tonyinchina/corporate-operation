@@ -905,7 +905,24 @@ def import_invoices(expense, template, output, cache_path, *, run_log: ImportLog
         return import_locked(expense, template, output, cache_path, run_log=run_log)
 
 
-def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False):
+def archive_year(issued: str) -> str:
+    try:
+        return f"{date.fromisoformat(issued).year:04d}"
+    except ValueError as error:
+        raise InvoiceError(f"开票日期无效，无法确定归档年份：{issued}") from error
+
+
+def archive_year_directories(folder: Path) -> list[Path]:
+    return sorted(
+        path for path in folder.iterdir()
+        if re.fullmatch(r"[0-9]{4}", path.name) and not path.is_symlink() and path.is_dir()
+    )
+
+
+def scan_invoices(
+    expense, history, cache, *, run_log: ImportLog, invoice_type: str | None = None, archived=False,
+    category_edits: dict[str, tuple[str, str]] | None = None,
+):
     updated_cache = cache.copy()
     pending = {}
     enriched = {}
@@ -920,7 +937,8 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: 
     errors = []
     present_numbers = set()
     run_log.detail("scan_started", directory=str(expense))
-    for path in sorted(expense.iterdir()):
+    directories = [expense, *archive_year_directories(expense)] if archived else [expense]
+    for path in (path for directory in directories for path in sorted(directory.iterdir())):
         if path.suffix.lower() != ".pdf":
             continue
         file_result = run_log.file(path.name, invoice_type=invoice_type)
@@ -935,6 +953,8 @@ def scan_invoices(expense, history, cache, *, run_log: ImportLog, invoice_type: 
             file_result.invoice_number = number
             if not category.strip() or category.strip() != category:
                 raise InvoiceError("费用类别为空或前后有空格")
+            if category_edits and (edit := category_edits.get(number)) and category == edit[0]:
+                category = edit[1]
             present_numbers.add(number)
             data = path.read_bytes()
             digest = sha256(data).hexdigest()
@@ -1085,7 +1105,7 @@ def main():
             print("没有需要确认的发票。")
             return 0
         print(f"批次 {batch} 已暂存。请登录网页，在「发票台账 → 待确认导入」逐张审核类型和推荐的发票类别。")
-        print("确认后，归档副本将命名为「发票类别_发票号码.pdf」并加入发票列表；原文件不变。")
+        print("确认后，副本将按开票年份归档为「发票类别_发票号码.pdf」并加入发票列表；原文件不变。")
         return 0
 
     args.expense = args.expense or INVOICE_ROOT / "expense"

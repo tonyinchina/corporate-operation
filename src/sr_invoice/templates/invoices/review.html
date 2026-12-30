@@ -10,7 +10,7 @@
   <h1>确认发票</h1>
   <p class="muted">请逐张核对并选择进项或销项及发票类别。系统会依据已标准化的文件名、发票科目和历史记录预选推荐类别，请人工审核后再确认。仅识别成功的发票可归档；确认前不入库。</p>
   {% if suggested_type %}
-  <p class="muted">确认后，归档副本将命名为「发票类别_发票号码.pdf」，原文件名及内容不变。</p>
+  <p class="muted">确认后，副本将按开票年份归档，命名为「发票类别_发票号码.pdf」，原文件名及内容不变。</p>
   {% endif %}
   {% set skipped = entries | selectattr('already_imported', 'defined') | list | length %}
   {% if skipped %}<p class="notice" role="status">已跳过 {{ skipped }} 个发票号码已入库的文件。</p>{% endif %}

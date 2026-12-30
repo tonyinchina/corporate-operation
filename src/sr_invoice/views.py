@@ -11,9 +11,11 @@ from flask import Blueprint, abort, current_app, flash, redirect, render_templat
 from openpyxl import Workbook
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from .import_invoices import BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceError, atomic_text_writer, write_import_log
+from .import_invoices import (
+    BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceError, archive_year, atomic_text_writer, write_import_log,
+)
 from .invoice_db import (
-    INVOICE_TYPES, find_invoice, import_folder, initialize,
+    INVOICE_TYPES, find_invoice, import_folder, initialize, invoice_files,
     list_invoice_categories, list_invoice_kinds, list_invoices, save_invoice_edit, set_booked, set_selected_booked,
     validate_category,
 )
@@ -458,10 +460,18 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         invoice = find_invoice(database, uid)
         if invoice is None:
             abort(404, description="找不到该发票。")
-        number, category, invoice_type = invoice
-        for root in (archive, folder):
-            directory = (root / invoice_type).resolve()
-            candidates = [directory / f"{category}_{number}.pdf", *sorted(directory.glob(f"*_{number}.pdf"))]
+        number, category, invoice_type, issued = invoice
+        archive_type = (archive / invoice_type).resolve()
+        directories = [archive_type, (folder / invoice_type).resolve()]
+        try:
+            yearly = archive_type / archive_year(issued)
+        except InvoiceError as error:
+            current_app.logger.warning("Invoice %s: %s", number, error)
+        else:
+            if not yearly.is_symlink():
+                directories.insert(0, yearly)
+        for directory in dict.fromkeys(directories):
+            candidates = [directory / f"{category}_{number}.pdf", *invoice_files(directory, number)]
             for path in candidates:
                 path = path.resolve()
                 if path.is_file() and path.parent == directory:

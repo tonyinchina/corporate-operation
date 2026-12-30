@@ -507,7 +507,8 @@ class InvoiceAppTests(unittest.TestCase):
         csrf = self.login()
         with patch("src.sr_invoice.import_invoices.parse_invoice", side_effect=self.parsed_rows):
             self.assertEqual(self.client.post("/import", data={"csrf": csrf}).status_code, 303)
-        archived = self.archive / "expense" / source.name
+        archived = self.archive / "expense" / "2026" / source.name
+        archived.parent.mkdir()
         archived.write_bytes(source.read_bytes())
         uid = self.uid()
         edit_url = f"/invoices/{uid}/edit"
@@ -558,7 +559,7 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertFalse(source.exists())
         self.assertEqual(moved.read_bytes(), self.number.encode())
         self.assertFalse(archived.exists())
-        renamed = self.archive / "sales" / f"服务费_{self.number}.pdf"
+        renamed = self.archive / "sales" / "2026" / f"服务费_{self.number}.pdf"
         self.assertEqual(renamed.read_bytes(), self.number.encode())
         with self.client.get(f"/invoices/{uid}/file") as original:
             self.assertEqual(original.data, moved.read_bytes())
@@ -725,7 +726,7 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertNotIn("不/合法", self.selection_cache.read_text(encoding="utf-8"))
         confirmed = self.confirm(csrf, url, (0, "expense", "餐费"), (1, "sales", "差旅费"))
         self.assertEqual(confirmed.status_code, 303)
-        self.assertTrue((self.archive / "sales" / f"差旅费_{second_number}.pdf").is_file())
+        self.assertTrue((self.archive / "sales" / "2026" / f"差旅费_{second_number}.pdf").is_file())
 
     def test_review_preselects_recommended_categories_for_manual_review(self):
         with connect(self.database) as db:
@@ -752,7 +753,7 @@ class InvoiceAppTests(unittest.TestCase):
         confirmed = self.confirm(csrf, uploaded.location, (0, "expense", "办公用品"),
                                  (1, "expense", "差旅费"), (2, "expense", "餐费"))
         self.assertEqual(confirmed.status_code, 303)
-        self.assertTrue((self.archive / "expense" / f"差旅费_{numbers[1]}.pdf").is_file())
+        self.assertTrue((self.archive / "expense" / "2026" / f"差旅费_{numbers[1]}.pdf").is_file())
 
     def test_category_recommendation_uses_subject_classification_and_category_names(self):
         history = {"subject": {}, "classification": {"餐饮服务": Counter({"餐费": 2, "招待费": 1})},
@@ -775,10 +776,15 @@ class InvoiceAppTests(unittest.TestCase):
         for source, number in zip(sources, numbers):
             source.write_bytes(number.encode())
         (inbox / "ignore.txt").write_text("not an invoice")
+        years = ("2024", "2025")
 
         def recognize(pdf, expected_number, category):
             self.assertIsNone(expected_number)
-            return self.parsed_rows(pdf, pdf.decode(), category)
+            number = pdf.decode()
+            rows = self.parsed_rows(pdf, number, category)
+            for row in rows:
+                row[3] = f"{years[numbers.index(number)]}-04-05"
+            return rows
 
         stdout = StringIO()
         with (
@@ -790,7 +796,7 @@ class InvoiceAppTests(unittest.TestCase):
         ):
             self.assertEqual(importer.main(), 0)
         self.assertEqual(list_invoices(self.database), [])
-        self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
+        self.assertEqual(list(self.archive.glob("[es]*/**/*.pdf")), [])
         self.assertEqual(self.import_logs(), [])
 
         self.assertEqual(self.client.get("/invoices").location, "/login")
@@ -819,9 +825,16 @@ class InvoiceAppTests(unittest.TestCase):
             {invoice["number"]: (invoice["invoice_type"], invoice["category"]) for invoice in list_invoices(self.database)},
             {numbers[0]: ("expense", "办公用品"), numbers[1]: ("sales", "服务费")},
         )
-        for source, kind, category, number in zip(sources, ("expense", "sales"), ("办公用品", "服务费"), numbers):
+        for source, kind, category, number, year in zip(
+            sources, ("expense", "sales"), ("办公用品", "服务费"), numbers, years,
+        ):
             self.assertEqual(source.read_bytes(), number.encode())
-            self.assertEqual((self.archive / kind / f"{category}_{number}.pdf").read_bytes(), number.encode())
+            archived = self.archive / kind / year / f"{category}_{number}.pdf"
+            self.assertEqual(archived.read_bytes(), number.encode())
+            archived.parent.parent.joinpath(archived.name).write_bytes(b"legacy copy")
+            with self.client.get(f"/invoices/{self.uid(number)}/file") as original:
+                self.assertEqual(original.status_code, 200)
+                self.assertEqual(original.data, number.encode())
         failure, success = self.import_logs()
         self.assertEqual([failure["status"], success["status"]], ["failed", "success"])
         self.assertEqual((success["batch"], success["source"]), (url[2], "local"))
@@ -892,7 +905,7 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(self.client.post(url[1], data={"csrf": csrf, "action": "discard"}).status_code, 303)
         self.assertNotIn(url[1], self.client.get("/invoices").get_data(as_text=True))
         self.assertEqual(list_invoices(self.database), [])
-        self.assertEqual(list(self.archive.glob("*/*.pdf")), [])
+        self.assertEqual(list(self.archive.rglob("*.pdf")), [])
         self.assertEqual(source.read_bytes(), self.number.encode())
 
     def test_upload_preselects_type_only_when_one_party_matches_host_company(self):
@@ -927,8 +940,8 @@ class InvoiceAppTests(unittest.TestCase):
                 (2, "sales", "服务费"), (3, "expense", "办公用品"),
             )
         self.assertEqual(response.status_code, 303)
-        self.assertTrue((self.archive / "expense" / f"服务费_{2:020}.pdf").is_file())
-        self.assertTrue((self.archive / "sales" / f"服务费_{3:020}.pdf").is_file())
+        self.assertTrue((self.archive / "expense" / "2026" / f"服务费_{2:020}.pdf").is_file())
+        self.assertTrue((self.archive / "sales" / "2026" / f"服务费_{3:020}.pdf").is_file())
 
     def test_upload_converts_image_and_skips_duplicate_number_across_formats(self):
         csrf = self.login()
@@ -962,7 +975,7 @@ class InvoiceAppTests(unittest.TestCase):
             confirmed = self.confirm(csrf, response.location, (0, "sales", "办公用品"))
             self.assertEqual(confirmed.status_code, 303)
             self.assertIn("导入失败 1 个文件", self.client.get(confirmed.location).get_data(as_text=True))
-            archive, = (self.archive / "sales").glob("*.pdf")
+            archive, = (self.archive / "sales" / "2026").glob("*.pdf")
             original = archive.read_bytes()
             self.assertEqual(archive.name, f"办公用品_{self.number}.pdf")
             duplicate = self.confirm(csrf, duplicate_review, (0, "sales", "办公用品"))
@@ -977,8 +990,8 @@ class InvoiceAppTests(unittest.TestCase):
 
         record, = list_invoices(self.database)
         self.assertEqual((record["number"], record["invoice_type"]), (self.number, "sales"))
-        self.assertEqual(list((self.archive / "sales").glob("*.pdf")), [archive])
-        self.assertEqual(list((self.archive / "expense").glob("*.pdf")), [])
+        self.assertEqual(list((self.archive / "sales").rglob("*.pdf")), [archive])
+        self.assertEqual(list((self.archive / "expense").rglob("*.pdf")), [])
         self.assertEqual(list((self.folder / "sales").glob("*.pdf")), [])
         self.assertEqual(archive.read_bytes(), original)
         with patch("src.sr_invoice.import_invoices.parse_invoice") as parse:
@@ -1047,7 +1060,9 @@ class InvoiceAppTests(unittest.TestCase):
 
     def test_upload_does_not_overwrite_existing_archive_or_partially_import_batch(self):
         csrf = self.login()
-        existing = self.add_invoice("expense")
+        existing = self.archive / "expense" / "2026" / f"餐费_{self.number}.pdf"
+        existing.parent.mkdir()
+        existing.write_bytes(self.number.encode())
         other_number = "00000000000000000002"
 
         def recognize(pdf, expected_number, category):
@@ -1089,8 +1104,8 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertEqual(saved.location, "/invoices")
         self.assertEqual({(row["invoice_type"], row["category"]) for row in list_invoices(self.database)},
                          {("expense", "餐费"), ("sales", "服务费")})
-        self.assertTrue((self.archive / "expense" / f"餐费_{self.number}.pdf").is_file())
-        self.assertTrue((self.archive / "sales" / f"服务费_{other}.pdf").is_file())
+        self.assertTrue((self.archive / "expense" / "2026" / f"餐费_{self.number}.pdf").is_file())
+        self.assertTrue((self.archive / "sales" / "2026" / f"服务费_{other}.pdf").is_file())
         self.assertEqual(list((self.archive / ".pending").iterdir()), [])
 
     def test_draft_is_bound_to_creating_session_and_can_be_cancelled(self):
@@ -1139,7 +1154,7 @@ class InvoiceAppTests(unittest.TestCase):
             response = self.upload(csrf, [("a.pdf", self.number.encode()), ("b.pdf", other_number.encode())])
             response = self.confirm(csrf, response.location, (0, "sales", "办公用品"), (1, "sales", "办公用品"))
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(list((self.archive / "sales").iterdir()), [])
+        self.assertEqual(list((self.archive / "sales").rglob("*.pdf")), [])
         self.assertEqual(list_invoices(self.database), [])
         log, = self.import_logs()
         self.assertEqual(log["status"], "failed")

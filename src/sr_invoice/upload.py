@@ -14,7 +14,8 @@ import pymupdf
 from werkzeug.datastructures import FileStorage
 
 from .import_invoices import (
-    BUYER_COLUMNS, FILENAME, HEADERS, ImportLog, InvoiceError, atomic_text_writer, fingerprint, parse_invoice,
+    BUYER_COLUMNS, FILENAME, HEADERS, ImportLog, InvoiceError, archive_year, archive_year_directories,
+    atomic_text_writer, fingerprint, parse_invoice,
 )
 from .invoice_db import INVOICE_TYPES, connect, initialize, insert_invoice, load_history, validate_category
 
@@ -61,11 +62,12 @@ def pdf_bytes(data, extension):
         raise InvoiceError("无法读取或转换图片") from error
 
 
-def archive_numbers(root):
+def archive_numbers(root: Path, *, yearly: bool = False):
     for invoice_type in INVOICE_TYPES:
         folder = root / invoice_type
         try:
-            paths = list(folder.iterdir())
+            directories = [folder, *archive_year_directories(folder)] if yearly else [folder]
+            paths = [path for directory in directories for path in directory.iterdir()]
         except FileNotFoundError:
             continue
         for path in paths:
@@ -279,7 +281,7 @@ def confirm_upload(database, root, scan_root, draft, entries, choices, *, run_lo
         committed = False
         try:
             history, types = load_history(db)
-            archived = set(archive_numbers(root)) | set(archive_numbers(scan_root))
+            archived = set(archive_numbers(root, yearly=True)) | set(archive_numbers(scan_root))
             for number, (kind, rows, _, _, result) in pending.items():
                 if number in types:
                     if types[number] != kind:
@@ -302,11 +304,13 @@ def confirm_upload(database, root, scan_root, draft, entries, choices, *, run_lo
             for number, (kind, rows, staged, digest, result) in pending.items():
                 if number in types:
                     continue
-                destination = root / kind / f"{rows[0][8]}_{number}.pdf"
                 try:
-                    destination.parent.mkdir(exist_ok=True)
+                    destination = root / kind / archive_year(rows[0][3]) / f"{rows[0][8]}_{number}.pdf"
+                    if destination.parent.is_symlink():
+                        raise InvoiceError(f"归档年份目录不能是符号链接：{destination.parent}")
+                    destination.parent.mkdir(parents=True, exist_ok=True)
                     link(staged, destination)
-                except OSError as error:
+                except (OSError, InvoiceError) as error:
                     result.mark("rejected", str(error))
                     raise
                 published.append((destination, result))

@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 from unicodedata import category as unicode_category, normalize
 
-from .import_invoices import BUYER_COLUMNS, FILENAME, ImportLog, InvoiceError, scan_invoices
+from .import_invoices import BUYER_COLUMNS, FILENAME, ImportLog, InvoiceError, archive_year, scan_invoices
 
 
 INVOICE_TYPES = {"expense": "进项", "sales": "销项"}
@@ -228,7 +228,7 @@ def list_invoices(database, *, uid=None):
 def find_invoice(database, uid):
     with connect(database) as db:
         return db.execute("""
-            SELECT i.number, COALESCE(e.category, i.category), i.invoice_type
+            SELECT i.number, COALESCE(e.category, i.category), i.invoice_type, i.issued
             FROM invoices i LEFT JOIN invoice_edits e USING (number) WHERE i.uid = ?
         """, (uid,)).fetchone()
 
@@ -258,7 +258,7 @@ def invoice_files(folder: Path, number: str) -> list[Path]:
 
 
 def move_invoice_files(
-    roots, archive: Path, number: str, source_type: str, target_type: str, new_category: str | None,
+    roots, archive: Path, number: str, source_type: str, target_type: str, new_category: str | None, issued: str,
 ) -> list[tuple[Path, Path, bool]]:
     moved = []
     try:
@@ -266,9 +266,18 @@ def move_invoice_files(
             rename = root == archive and new_category is not None
             if source_type == target_type and not rename:
                 continue
-            for source in invoice_files(root / source_type, number):
+            source_dir = root / source_type
+            sources = invoice_files(source_dir, number)
+            if root == archive:
+                year_dir = source_dir / archive_year(issued)
+                if not year_dir.is_symlink():
+                    sources.extend(invoice_files(year_dir, number))
+            for source in sources:
                 name = f"{new_category}_{source.name.partition('_')[2]}" if rename else source.name
-                destination = root / target_type / name
+                destination_dir = root / target_type / source.parent.relative_to(source_dir)
+                if destination_dir.is_symlink():
+                    raise InvoiceError(f"目标目录不能是符号链接：{destination_dir}")
+                destination = destination_dir / name
                 if source.parent == destination.parent and normalize("NFC", source.name) == normalize("NFC", name):
                     continue
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -312,12 +321,12 @@ def save_invoice_edit(
     with connect(database) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
-            SELECT i.number, i.invoice_type, COALESCE(e.category, i.category)
+            SELECT i.number, i.invoice_type, COALESCE(e.category, i.category), i.issued
             FROM invoices i LEFT JOIN invoice_edits e USING (number) WHERE i.uid = ?
         """, (uid,)).fetchone()
         if row is None:
             return False
-        number, current_type, current_category = row
+        number, current_type, current_category, issued = row
         new_category = validate_category(category) if category != current_category else None
         if new_category is not None:
             category = new_category
@@ -331,7 +340,7 @@ def save_invoice_edit(
         if invoice_type != current_type:
             db.execute("UPDATE invoices SET invoice_type = ? WHERE number = ?", (invoice_type, number))
         archive = archive.resolve()
-        moved = move_invoice_files((archive, folder), archive, number, current_type, invoice_type, new_category)
+        moved = move_invoice_files((archive, folder), archive, number, current_type, invoice_type, new_category, issued)
         try:
             db.commit()
         except BaseException:
