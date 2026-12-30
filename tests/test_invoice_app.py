@@ -517,7 +517,7 @@ class InvoiceAppTests(unittest.TestCase):
                        "VALUES ('2', '', '', '', '', '数电票(专用发票)')")
         self.client.post(f"/invoices/{uid}/status", data={"csrf": csrf, "status": "booked"})
         page = self.client.get("/invoices" + filters).get_data(as_text=True)
-        self.assertIn('<th scope="col">发票类别</th>', page)
+        self.assertIn('<th scope="col">发票科目</th>', page)
         self.assertIn('<th scope="col">购买方</th>', page)
         self.assertRegex(page, r'测试购买方<small [^>]*>913101147442153036</small>')
         self.assertRegex(page, r'测试销售方<small [^>]*>123</small>')
