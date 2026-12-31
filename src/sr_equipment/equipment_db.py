@@ -20,6 +20,10 @@ DEVICE_FIELDS = {
     "remark": "备注",
 }
 DEVICE_STATUSES = ("在用", "维修中", "备用", "报废")
+VEHICLE_FIELDS = {
+    "plate_no": "车牌号", "vehicle_type": "车辆类型", "department": "归属部门",
+    "contact": "联系人", "phone": "联系电话",
+}
 NETWORKS = ("内网", "外网")
 REPAIR_STATUSES = ("处理中", "已完成")
 INSPECTION_RESULTS = ("正常", "异常")
@@ -48,6 +52,14 @@ CREATE TABLE IF NOT EXISTS devices (
   {_device_columns()},
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vehicles (
+  id INTEGER PRIMARY KEY,
+  plate_no TEXT NOT NULL UNIQUE CHECK (plate_no <> ''),
+  vehicle_type TEXT NOT NULL DEFAULT '',
+  department TEXT NOT NULL DEFAULT '',
+  contact TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS repairs (
   id INTEGER PRIMARY KEY,
@@ -190,6 +202,60 @@ def list_departments(database: Path) -> list[str]:
     with connect(database) as connection:
         rows = connection.execute("SELECT DISTINCT department FROM devices WHERE department <> '' ORDER BY department")
         return [row[0] for row in rows]
+
+
+def list_vehicles(database: Path) -> list[sqlite3.Row]:
+    with connect(database) as connection:
+        return connection.execute("SELECT * FROM vehicles ORDER BY department, plate_no").fetchall()
+
+
+def find_vehicle(database: Path, vehicle_id: int) -> sqlite3.Row | None:
+    with connect(database) as connection:
+        return connection.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+
+
+def insert_vehicle(connection: sqlite3.Connection, values: dict[str, str]) -> bool:
+    cursor = connection.execute(
+        """INSERT INTO vehicles (plate_no, vehicle_type, department, contact, phone)
+           VALUES (:plate_no, :vehicle_type, :department, :contact, :phone)
+           ON CONFLICT(plate_no) DO NOTHING""",
+        values,
+    )
+    return cursor.rowcount == 1
+
+
+def save_vehicle(database: Path, form, vehicle_id: int | None = None) -> None:
+    values = {field: (form.get(field) or "").strip() for field in VEHICLE_FIELDS}
+    values["plate_no"] = values["plate_no"].upper()
+    if not values["plate_no"]:
+        raise EquipmentError("车牌号不能为空。")
+    for field, label in VEHICLE_FIELDS.items():
+        if len(values[field]) > 200:
+            raise EquipmentError(f"{label}不能超过 200 个字符。")
+    with connect(database) as connection:
+        if vehicle_id is None:
+            if insert_vehicle(connection, values):
+                return
+        else:
+            try:
+                cursor = connection.execute(
+                    """UPDATE vehicles SET plate_no = :plate_no, vehicle_type = :vehicle_type,
+                       department = :department, contact = :contact, phone = :phone WHERE id = :id""",
+                    dict(values, id=vehicle_id),
+                )
+            except sqlite3.IntegrityError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise
+            else:
+                if cursor.rowcount == 0:
+                    raise EquipmentError("车辆不存在。")
+                return
+        raise EquipmentError(f"车牌号 {values['plate_no']} 已存在。")
+
+
+def delete_vehicle(database: Path, vehicle_id: int) -> bool:
+    with connect(database) as connection:
+        return connection.execute("DELETE FROM vehicles WHERE id = ?", (vehicle_id,)).rowcount == 1
 
 
 def insert_repair(connection, device_id, reported_on, fault, action="", completed_on="") -> int:

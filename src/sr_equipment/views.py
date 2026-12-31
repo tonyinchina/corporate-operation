@@ -4,10 +4,10 @@ from pathlib import Path
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 
 from .equipment_db import (
-    DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, NETWORKS, PERIOD_PATTERN, REPAIR_STATUSES,
-    EquipmentError, add_inspection, add_repair, clean_device, complete_repair, find_device, initialize,
-    list_departments, list_devices, list_inspections, list_periods, list_repairs, list_uninspected,
-    period_of, save_device,
+    DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, NETWORKS, PERIOD_PATTERN, REPAIR_STATUSES, VEHICLE_FIELDS,
+    EquipmentError, add_inspection, add_repair, clean_device, complete_repair, delete_vehicle, find_device,
+    find_vehicle, initialize, list_departments, list_devices, list_inspections, list_periods, list_repairs,
+    list_uninspected, list_vehicles, period_of, save_device, save_vehicle,
 )
 
 
@@ -126,5 +126,37 @@ def create_blueprint(database: Path) -> Blueprint:
             inspections=list_inspections(database, period=period),
             pending=list_uninspected(database, period),
         )
+
+    @blueprint.get("/equipment/vehicles")
+    def vehicles():
+        return render_template("equipment/vehicles.html", vehicles=list_vehicles(database), fields=VEHICLE_FIELDS)
+
+    @blueprint.route("/equipment/vehicles/new", methods=["GET", "POST"])
+    @blueprint.route("/equipment/vehicles/<int:vehicle_id>/edit", methods=["GET", "POST"])
+    def vehicle_form(vehicle_id: int | None = None):
+        vehicle = find_vehicle(database, vehicle_id) if vehicle_id is not None else None
+        if vehicle_id is not None and vehicle is None:
+            abort(404, description="车辆不存在。")
+        values = dict(vehicle) if vehicle is not None else {}
+        error = None
+        if request.method == "POST":
+            try:
+                save_vehicle(database, request.form, vehicle_id)
+            except EquipmentError as exc:
+                values, error = request.form, str(exc)
+            else:
+                flash("车辆档案已保存。")
+                return redirect(url_for("equipment.vehicles"), code=303)
+        page = render_template(
+            "equipment/vehicle_form.html", vehicle=vehicle, values=values, error=error, fields=VEHICLE_FIELDS,
+        )
+        return (page, 400) if error else page
+
+    @blueprint.post("/equipment/vehicles/<int:vehicle_id>/delete")
+    def remove_vehicle(vehicle_id: int):
+        if not delete_vehicle(database, vehicle_id):
+            abort(404, description="车辆不存在。")
+        flash("车辆档案已删除。")
+        return redirect(url_for("equipment.vehicles"), code=303)
 
     return blueprint

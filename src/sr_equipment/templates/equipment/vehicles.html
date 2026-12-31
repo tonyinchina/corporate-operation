@@ -1,0 +1,24 @@
+{% extends "equipment/layout.html" %}
+{% block title %}车辆管理 · 企业运营管理系统{% endblock %}
+{% block page %}
+<header class="page-header">
+  <h1>车辆管理</h1>
+  <a class="primary" href="{{ url_for('equipment.vehicle_form') }}">新增车辆</a>
+</header>
+<p class="muted">共 {{ vehicles|length }} 辆车。车辆档案独立维护，修改不会覆盖设备台账中的信息。</p>
+<div class="table-wrap"><table>
+  <thead><tr>
+    {% for label in fields.values() %}<th scope="col">{{ label }}</th>{% endfor %}
+    <th scope="col">操作</th>
+  </tr></thead>
+  <tbody>
+    {% for vehicle in vehicles %}
+    <tr>
+      <th scope="row">{{ vehicle.plate_no }}</th>
+      {% for field in fields if field != 'plate_no' %}<td>{{ vehicle[field] or '—' }}</td>{% endfor %}
+      <td><a href="{{ url_for('equipment.vehicle_form', vehicle_id=vehicle.id) }}" aria-label="编辑车辆 {{ vehicle.plate_no }}">编辑</a></td>
+    </tr>
+    {% else %}<tr><td colspan="{{ fields|length + 1 }}" class="muted">暂无车辆。</td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

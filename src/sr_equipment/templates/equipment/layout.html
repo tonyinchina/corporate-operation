@@ -2,11 +2,20 @@
 {% block styles %}<link rel="stylesheet" href="{{ url_for('equipment.static', filename='equipment.css') }}">{% endblock %}
 {% block content %}
 <main class="shell workspace equipment">
-  <nav class="equipment-tabs" aria-label="设备管理">
-    {% for endpoint, label in [('equipment.devices', '设备台账'), ('equipment.repairs', '维修记录'), ('equipment.inspections', '例行巡检')] %}
-    <a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>
-    {% endfor %}
-  </nav>
+  <div class="equipment-navigation">
+    <p class="eyebrow"><a href="{{ url_for('portal') }}">返回管理中台</a></p>
+    <nav class="equipment-tabs" aria-label="设备管理">
+      {% set active_tab = request.endpoint %}
+      {% if active_tab in ('equipment.device_detail', 'equipment.new_device', 'equipment.edit_device') %}
+        {% set active_tab = 'equipment.devices' %}
+      {% elif active_tab == 'equipment.vehicle_form' %}
+        {% set active_tab = 'equipment.vehicles' %}
+      {% endif %}
+      {% for endpoint, label in [('equipment.devices', '设备台账'), ('equipment.repairs', '维修记录'), ('equipment.inspections', '例行巡检'), ('equipment.vehicles', '车辆管理')] %}
+      <a href="{{ url_for(endpoint) }}"{% if active_tab == endpoint %} aria-current="{{ 'page' if request.endpoint == endpoint else 'location' }}"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+  </div>
   {% with messages = get_flashed_messages(with_categories=true) %}
   {% for category, message in messages %}
   <p class="notice{% if category == 'error' %} notice-error{% endif %}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>

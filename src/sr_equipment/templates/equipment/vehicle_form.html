@@ -1,0 +1,31 @@
+{% extends "equipment/layout.html" %}
+{% set heading = '编辑车辆' if vehicle else '新增车辆' %}
+{% block title %}{{ heading }} · 企业运营管理系统{% endblock %}
+{% block page %}
+<h1>{{ heading }}</h1>
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" class="card">
+  <input type="hidden" name="csrf" value="{{ session.csrf }}">
+  <div class="form-grid">
+    {% for field, label in fields.items() %}
+    <label>{{ label }}{% if field == 'plate_no' %}（必填）{% endif %}
+      <input type="{{ 'tel' if field == 'phone' else 'text' }}" name="{{ field }}" value="{{ values.get(field) or '' }}" maxlength="200"{% if field == 'plate_no' %} required{% endif %}>
+    </label>
+    {% endfor %}
+  </div>
+  <div class="actions">
+    <button type="submit" class="primary">保存</button>
+    <a href="{{ url_for('equipment.vehicles') }}">取消</a>
+  </div>
+</form>
+{% if vehicle %}
+<details class="card vehicle-removal">
+  <summary>删除车辆档案</summary>
+  <form method="post" action="{{ url_for('equipment.remove_vehicle', vehicle_id=vehicle.id) }}">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <p>删除 {{ vehicle.plate_no }} 的档案不会删除设备台账中的记录。</p>
+    <button type="submit" class="secondary">确认删除</button>
+  </form>
+</details>
+{% endif %}
+{% endblock %}

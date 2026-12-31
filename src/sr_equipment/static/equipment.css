@@ -2,9 +2,12 @@
 .equipment .notice { margin: 0; }
 .equipment h2 { font-size: 24px; margin-bottom: 16px; }
 .notice-error { border-left-color: #c00; }
-.equipment-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
-.equipment-tabs a { padding: 8px 16px; border: 1px solid var(--hairline); border-radius: 9999px; background: var(--canvas); font-size: 14px; text-decoration: none; }
-.equipment-tabs a[aria-current="page"] { color: var(--canvas); background: var(--blue); border-color: var(--blue); }
+.equipment-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--pearl); }
+.equipment-tabs a { padding: 10px 4px; border-radius: 8px; font-size: 14px; font-weight: 600; text-align: center; text-decoration: none; }
+.equipment-tabs a:hover:not([aria-current]) { background: var(--canvas); text-decoration: underline; }
+.equipment-tabs a[aria-current] { color: var(--canvas); background: var(--blue); }
+.equipment-tabs a:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.vehicle-removal summary { cursor: pointer; }
 .page-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; }
 .page-header h1, .equipment > h1 { font-size: 40px; }
 a.primary, a.secondary { display: inline-block; text-decoration: none; }
@@ -28,3 +31,4 @@ textarea { width: 100%; padding: 8px 16px; font: inherit; color: inherit; border
 .details dt { color: var(--muted); font-size: 12px; }
 .details dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) { .inline-form { flex-wrap: wrap; } }
+@media (max-width: 480px) { .equipment-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

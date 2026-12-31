@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from app import create_app
-from src.sr_equipment.equipment_db import list_devices, list_inspections, list_repairs
+from src.sr_equipment.equipment_db import list_devices, list_inspections, list_repairs, list_vehicles
 from src.sr_equipment.import_templates import import_device_list
 
 
@@ -69,6 +69,45 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual(abnormal.status_code, 303)
         self.assertEqual(list_inspections(self.database, period="2025-Q2"), [])
 
+    def test_equipment_navigation_highlights_the_requested_section(self):
+        self.login()
+        for url, label in (
+            ("/equipment", "设备台账"), ("/equipment/repairs", "维修记录"),
+            ("/equipment/inspections", "例行巡检"), ("/equipment/vehicles", "车辆管理"),
+        ):
+            with self.subTest(url=url):
+                page = self.client.get(url).get_data(as_text=True)
+                self.assertIn('<a href="/">返回管理中台</a>', page)
+                self.assertEqual(re.findall(r'aria-current="page">([^<]+)', page), [label])
+        self.assertIn("待巡检设备", page := self.client.get("/equipment/inspections").get_data(as_text=True))
+        self.assertIn("切换季度", page)
+
+    def test_maintains_vehicles_without_changing_equipment(self):
+        self.assertEqual(self.client.get("/equipment/vehicles").location, "/login")
+        self.login()
+        path = "/equipment/vehicles/new"
+        self.assertEqual(self.client.post(path, data={"plate_no": "A123"}).status_code, 400)
+        self.assertIn("车牌号不能为空", self.post(path, plate_no=" ").get_data(as_text=True))
+        self.post("/equipment/devices/new", serial_no="D1", plate_no="A123")
+        created = self.post(path, plate_no=" a123 ", vehicle_type="牵引车", department="作业部", contact="测试员", phone="00123")
+        self.assertEqual((created.status_code, created.location), (303, "/equipment/vehicles"))
+        [vehicle] = list_vehicles(self.database)
+        self.assertEqual((vehicle["plate_no"], vehicle["vehicle_type"]), ("A123", "牵引车"))
+        self.assertEqual(self.post(path, plate_no="a123").status_code, 400)
+        self.post(path, plate_no="A456")
+        base = f"/equipment/vehicles/{vehicle['id']}"
+        self.assertEqual(self.post(f"{base}/edit", plate_no="A456").status_code, 400)
+        self.assertEqual(self.post(
+            f"{base}/edit", plate_no="A123", department="运行部", contact="新联系人", phone="00124",
+        ).status_code, 303)
+        page = self.client.get("/equipment/vehicles").get_data(as_text=True)
+        for text in ("运行部", "新联系人", "00124"):
+            self.assertIn(text, page)
+        self.assertEqual(self.post(f"{base}/delete").status_code, 303)
+        self.assertEqual(self.client.get(f"{base}/edit").status_code, 404)
+        self.assertEqual([vehicle["plate_no"] for vehicle in list_vehicles(self.database)], ["A456"])
+        self.assertEqual([device["plate_no"] for device in list_devices(self.database)], ["A123"])
+
     def test_imports_device_list_template(self):
         source = self.root / "devices.csv"
         source.write_text(
@@ -87,3 +126,29 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual((repair["reported_on"], repair["status"]), ("2025-07-23", "已完成"))
         [inspection] = list_inspections(self.database)
         self.assertEqual((inspection["period"], inspection["result"], inspection["findings"]), ("2025-Q2", "未记录", "电源线老化"))
+
+    def test_imports_devices_only_and_seeds_vehicles_without_overwriting_edits(self):
+        source = self.root / "fleet.csv"
+        source.write_text(
+            "设备序列号,车牌号,车辆类型,设备使用部门,联系人,联系电话,维修记录（2025年）,巡检日期（Q2）\n"
+            "D1,a123,,作业部,旧联系人,,2025-07-23 修复,2025-04-04\n"
+            "D2,A123,牵引车,其他部门,新联系人,00123,,\n"
+            "D1,A123,牵引车,,另一联系人,00999,,\n"
+            "D3,,,,,,,\n",
+            encoding="utf-8-sig",
+        )
+        report = import_device_list(self.database, source, None, seed_vehicles=True)
+        self.assertEqual((report["devices"], report["vehicles"], len(report["skipped"])), (3, 1, 1))
+        self.assertTrue(any("归属部门、联系人、联系电话不一致" in warning for warning in report["warnings"]))
+        self.assertEqual(list_repairs(self.database), [])
+        self.assertEqual(list_inspections(self.database), [])
+        [vehicle] = list_vehicles(self.database)
+        self.assertEqual(
+            (vehicle["plate_no"], vehicle["vehicle_type"], vehicle["department"], vehicle["contact"], vehicle["phone"]),
+            ("A123", "牵引车", "作业部", "新联系人", "00123"),
+        )
+        self.login()
+        self.post(f"/equipment/vehicles/{vehicle['id']}/edit", plate_no="A123", phone="00987")
+        repeat = import_device_list(self.database, source, None, seed_vehicles=True)
+        self.assertEqual((repeat["devices"], repeat["vehicles"]), (0, 0))
+        self.assertEqual(list_vehicles(self.database)[0]["phone"], "00987")
