@@ -3,20 +3,24 @@ from io import BytesIO
 import json
 from pathlib import Path
 
-from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, send_file, url_for
+from flask import (
+    Blueprint, abort, current_app, flash, redirect, render_template, request, send_file, session, url_for,
+)
 
 from .equipment_db import (
     DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, ISSUE_OPTIONS, NETWORKS, PENDING_RESULT, PERIOD_PATTERN,
     REPAIR_STATUSES, VEHICLE_FIELDS, YES_NO, EquipmentError, add_photo, add_plan_devices, clean_device, connect,
     create_plan, delete_photo, delete_vehicle, find_device, find_item, find_photo, find_plan, find_repair,
-    find_vehicle, initialize, list_departments, list_devices, list_inspections, list_periods, list_photos,
+    find_vehicle, initialize, list_departments, list_device_types, list_devices, list_inspections, list_periods, list_photos,
     list_plan_items, list_plans, list_repairs, list_vehicles, period_of, photo_paths, record_item, remove_plan_item,
     save_device, save_repair, save_vehicle, set_repair_archive, update_plan,
 )
 from .equipment_files import (
-    MAX_IMAGE_SIZE, clean_label, load_photo_labels, remove_file, resolve, save_inspection_photo, save_repair_archive,
+    MAX_IMAGE_SIZE, clean_label, load_photo_labels, read_upload, remove_file, resolve, save_inspection_photo,
+    rename_repair_voucher, save_repair_voucher,
 )
 from .repair_form import fill_repair_order
+from .voucher_ocr import recognize_voucher
 
 
 PHOTO_ROWS = 6
@@ -29,6 +33,16 @@ REQUEST_LIMITS = {
     "equipment.add_devices_to_plan": (1024 * 1024, 20000),
 }
 XLSX_MIMETYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+VOUCHER_SESSION_KEY = "repair_voucher"
+SIGNOFF_FIELDS = ("works_normally", "has_issue", "remaining_issue", "signer", "signed_on")
+SIGNOFF_LABELS = {
+    "works_normally": "设备是否正常使用", "has_issue": "是否有遗留问题", "remaining_issue": "遗留问题",
+    "signer": "签收人", "signed_on": "签收时间",
+}
+
+
+def compact_code(text: str) -> str:
+    return "".join(char for char in (text or "").upper() if char.isalnum())
 
 
 def create_blueprint(database: Path, files_root: Path | None = None, selection_cache: Path | None = None) -> Blueprint:
@@ -137,32 +151,42 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
             status=status, q=q, statuses=REPAIR_STATUSES,
         )
 
-    def repair_page(order, values, error=None):
+    def repair_page(order, values, error=None, filters=None, recognized=None):
+        filters = filters or {}
+        devices = [] if order else list_devices(
+            database, department=filters.get("department", ""), device_type=filters.get("device_type", ""),
+        )
         page = render_template(
-            "equipment/repair_form.html", order=order, values=values, error=error,
-            devices=list_devices(database) if order is None else [], statuses=REPAIR_STATUSES,
-            yes_no=YES_NO, issue_options=ISSUE_OPTIONS,
+            "equipment/repair_form.html", order=order, values=values, error=error, devices=devices,
+            filters=filters, departments=list_departments(database), device_types=list_device_types(database),
+            statuses=REPAIR_STATUSES, yes_no=YES_NO, issue_options=ISSUE_OPTIONS, recognized=recognized,
+            signoff_labels=SIGNOFF_LABELS,
         )
         return (page, 400) if error else page
 
+    def device_filters(source):
+        return {key: source.get(key, "").strip() for key in ("department", "device_type")}
+
     @blueprint.route("/equipment/repairs/new", methods=["GET", "POST"])
     def new_repair():
+        filters = device_filters(request.values)
         if request.method == "POST":
             try:
                 order_id = save_repair(database, request.form)
-            except EquipmentError as error:
-                return repair_page(None, request.form, str(error))
-            flash(f"维修工单 {find_repair(database, order_id)['order_no']} 已发起。")
+            except EquipmentError as exc:
+                return repair_page(None, request.form, str(exc), filters)
+            flash(f"维修工单 {find_repair(database, order_id)['order_no']} 已创建。")
             return redirect(url_for("equipment.repair_detail", order_id=order_id), code=303)
         values = {"reported_on": date.today().isoformat(), "status": REPAIR_STATUSES[0]}
         device_id = request.args.get("device_id", type=int)
         if device_id is not None:
             device = device_or_404(device_id)
+            filters = {"department": device["department"], "device_type": device["device_type"]}
             values |= {
                 "device_id": str(device_id), "customer": device["department"],
                 "reporter": device["contact"], "reporter_phone": device["phone"],
             }
-        return repair_page(None, values)
+        return repair_page(None, values, filters=filters)
 
     @blueprint.route("/equipment/repairs/<int:order_id>", methods=["GET", "POST"])
     def repair_detail(order_id):
@@ -170,11 +194,83 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
         if request.method == "POST":
             try:
                 save_repair(database, request.form, order_id)
-            except EquipmentError as error:
-                return repair_page(order, request.form, str(error))
+            except EquipmentError as exc:
+                return repair_page(order, request.form, str(exc))
             flash("维修工单已更新。")
+            sync_voucher_name(repair_or_404(order_id))
             return redirect(url_for("equipment.repair_detail", order_id=order_id), code=303)
-        return repair_page(order, dict(order))
+        values, recognized = dict(order), None
+        stash = session.pop(VOUCHER_SESSION_KEY, None)
+        if isinstance(stash, dict) and stash.get("order_id") == order_id:
+            stashed = stash.get("values", {})
+            found = {key: stashed[key] for key in SIGNOFF_FIELDS if stashed.get(key)}
+            values |= found
+            recognized = {"fields": list(found), "notes": stash.get("notes", [])}
+        return repair_page(order, values, recognized=recognized)
+
+    def sync_voucher_name(order):
+        if not order["archive_file"] or not order["signed_on"]:
+            return
+        try:
+            renamed = rename_repair_voucher(files_root, order["archive_file"], order["signed_on"])
+        except (OSError, EquipmentError):
+            flash(f"签收时间已保存，但归档件 {Path(order['archive_file']).name} 未能按新日期改名。", "error")
+            return
+        if renamed == order["archive_file"]:
+            return
+        try:
+            set_repair_archive(database, order["id"], renamed)
+        except Exception:
+            (files_root / renamed).replace(files_root / order["archive_file"])
+            raise
+        flash(f"归档件已按签收时间改名为 {Path(renamed).name}。")
+
+    def recognize_into_session(order, data):
+        result = recognize_voucher(data, earliest=order["reported_on"])
+        notes = list(result.notes)
+        if result.serial_no and compact_code(result.serial_no) != compact_code(order["serial_no"]):
+            notes.append(f"识别到的序列号 {result.serial_no} 与本工单设备 {order['serial_no']} 不一致，请确认上传的是否为本工单。")
+        if result.order_no and result.order_no != order["order_no"]:
+            notes.append(f"识别到的工单号 {result.order_no} 与本工单 {order['order_no']} 不一致，请确认上传的是否为本工单。")
+        session[VOUCHER_SESSION_KEY] = {"order_id": order["id"], "values": result.values, "notes": notes}
+        return result
+
+    def back_to_signoff(order_id):
+        return redirect(url_for("equipment.repair_detail", order_id=order_id, _anchor="signoff"), code=303)
+
+    @blueprint.post("/equipment/repairs/<int:order_id>/archive")
+    def repair_archive_upload(order_id):
+        order = repair_or_404(order_id)
+        upload = request.files.get("archive")
+        if upload is None or not upload.filename:
+            flash("请选择签字回传的维修工单（PDF 或图片）。", "error")
+            return redirect(url_for("equipment.repair_detail", order_id=order_id, _anchor="archive"), code=303)
+        try:
+            data = read_upload(upload)
+            result = recognize_into_session(order, data)
+            day = result.values.get("signed_on") or date.today().isoformat()
+            relative = save_repair_voucher(files_root, day, data, upload.filename, order["archive_file"])
+            previous = set_repair_archive(database, order_id, relative)
+        except EquipmentError as exc:
+            session.pop(VOUCHER_SESSION_KEY, None)
+            flash(str(exc), "error")
+            return redirect(url_for("equipment.repair_detail", order_id=order_id, _anchor="archive"), code=303)
+        if previous and previous != relative:
+            remove_file(files_root, previous)
+        flash(f"签字工单已归档为 {Path(relative).name}。")
+        return back_to_signoff(order_id)
+
+    @blueprint.post("/equipment/repairs/<int:order_id>/archive/recognize")
+    def repair_archive_recognize(order_id):
+        order = repair_or_404(order_id)
+        if not order["archive_file"]:
+            abort(404, description="该工单尚未归档签字件。")
+        try:
+            data = resolve(files_root, order["archive_file"]).read_bytes()
+        except (OSError, EquipmentError):
+            abort(404, description="归档文件不存在。")
+        recognize_into_session(order, data)
+        return back_to_signoff(order_id)
 
     @blueprint.get("/equipment/repairs/<int:order_id>/form.xlsx")
     def repair_workbook(order_id):
@@ -183,24 +279,6 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
             BytesIO(fill_repair_order(order)), mimetype=XLSX_MIMETYPE, as_attachment=True,
             download_name=f"硬件维修服务单_{order['order_no']}.xlsx",
         )
-
-    @blueprint.post("/equipment/repairs/<int:order_id>/archive")
-    def repair_archive_upload(order_id):
-        order = repair_or_404(order_id)
-        upload = request.files.get("archive")
-        if upload is None or not upload.filename:
-            flash("请选择签字回传的维修工单扫描件。", "error")
-            return redirect(url_for("equipment.repair_detail", order_id=order_id, _anchor="archive"), code=303)
-        try:
-            relative = save_repair_archive(files_root, order["order_no"], order["plate_no"] or order["serial_no"], upload)
-            previous = set_repair_archive(database, order_id, relative)
-        except EquipmentError as error:
-            flash(str(error), "error")
-        else:
-            if previous and previous != relative:
-                remove_file(files_root, previous)
-            flash("签字工单已归档。")
-        return redirect(url_for("equipment.repair_detail", order_id=order_id, _anchor="archive"), code=303)
 
     @blueprint.get("/equipment/repairs/<int:order_id>/archive")
     def repair_archive_file(order_id):

@@ -21,7 +21,7 @@
 <section class="card" id="repairs">
   <div class="section-header">
     <h2>维修工单</h2>
-    <a class="primary" href="{{ url_for('equipment.new_repair', device_id=device.id) }}">发起维修工单</a>
+    <a class="primary" href="{{ url_for('equipment.new_repair', device_id=device.id) }}">创建维修工单</a>
   </div>
   <div class="table-wrap"><table>
     <thead><tr><th scope="col">工单号</th><th scope="col">报修时间</th><th scope="col">报修人</th><th scope="col">故障现象</th><th scope="col">维修记录</th><th scope="col">修复状态</th><th scope="col">修复日期</th><th scope="col">签字件</th></tr></thead>

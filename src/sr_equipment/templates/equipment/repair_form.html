@@ -1,36 +1,57 @@
 {% extends "equipment/layout.html" %}
+{% set recognized_fields = recognized.fields if recognized else [] %}
 {% macro radios(name, options, current) %}
   {% for option in options %}
   <label class="choice"><input type="radio" name="{{ name }}" value="{{ option }}"{% if current == option %} checked{% endif %}>{{ option }}</label>
   {% endfor %}
-  <label class="choice"><input type="radio" name="{{ name }}" value=""{% if not current %} checked{% endif %}>未填写</label>
 {% endmacro %}
-{% block title %}{{ order.order_no if order else '发起维修工单' }} · 企业运营管理系统{% endblock %}
+{% macro mark(field, base="") %}{% set classes = [base, 'recognized' if field in recognized_fields else '']|select|join(' ') %}{% if classes %} class="{{ classes }}"{% endif %}{% endmacro %}
+{% block title %}{{ order.order_no if order else '创建维修工单' }} · 企业运营管理系统{% endblock %}
 {% block page %}
 <header class="page-header">
   <div>
     {% if order %}<p class="eyebrow">{{ order.status }} · {{ order.serial_no }}{% if order.plate_no %} · {{ order.plate_no }}{% endif %}</p>{% endif %}
-    <h1>{{ '维修工单 ' ~ order.order_no if order else '发起维修工单' }}</h1>
+    <h1>{{ '维修工单 ' ~ order.order_no if order else '创建维修工单' }}</h1>
   </div>
   {% if order %}<a class="secondary" href="{{ url_for('equipment.repair_workbook', order_id=order.id) }}">下载维修服务单（Excel）</a>{% endif %}
 </header>
 {% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
 
-<form method="post" class="card repair-form">
+{% if not order %}
+<form method="get" class="filters" aria-label="筛选报修设备">
+  <label><span class="sr-only">使用部门</span>
+    <select name="department">
+      <option value="">全部部门</option>
+      {% for value in departments %}<option{% if filters.department == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+    </select>
+  </label>
+  <label><span class="sr-only">设备类型</span>
+    <select name="device_type">
+      <option value="">全部设备类型</option>
+      {% for value in device_types %}<option{% if filters.device_type == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="secondary">筛选设备</button>
+</form>
+{% endif %}
+
+<form method="post" class="card">
   <input type="hidden" name="csrf" value="{{ session.csrf }}">
   <h2>报修信息</h2>
   <div class="form-grid">
     {% if order %}
     <div class="readonly"><span>设备</span>
       <a href="{{ url_for('equipment.device_detail', device_id=order.device_id) }}">{{ order.serial_no }}</a>
-      <span class="muted">{{ order.device_type or '设备' }} · {{ order.model or '型号未填' }}{% if order.plate_no %} · {{ order.plate_no }}{% endif %}</span>
+      <span class="muted">{{ [order.device_type, order.model, order.plate_no]|select|join(' · ') }}</span>
     </div>
     {% else %}
-    <label>报修设备
+    <input type="hidden" name="department" value="{{ filters.department or '' }}">
+    <input type="hidden" name="device_type" value="{{ filters.device_type or '' }}">
+    <label>设备序列号
       <select name="device_id" required>
-        <option value="">请选择设备</option>
+        <option value="">{{ '请选择设备序列号（%d 台）'|format(devices|length) if devices else '没有符合筛选条件的设备' }}</option>
         {% for device in devices %}
-        <option value="{{ device.id }}"{% if values.device_id|string == device.id|string %} selected{% endif %}>{{ device.serial_no }}{% if device.plate_no %} · {{ device.plate_no }}{% endif %}{% if device.model %} · {{ device.model }}{% endif %}</option>
+        <option value="{{ device.id }}"{% if values.device_id|string == device.id|string %} selected{% endif %}>{{ ([device.serial_no, device.plate_no, device.model])|select|join(' · ') }}</option>
         {% endfor %}
       </select>
     </label>
@@ -55,17 +76,27 @@
   </div>
   <label class="wide">维修记录<textarea name="action" rows="3" maxlength="500" placeholder="如：返厂更换摄像头">{{ values.action or '' }}</textarea></label>
 
-  <h2 class="section-gap">客户签收记录</h2>
-  <div class="form-grid">
-    <fieldset class="choices"><legend>设备是否正常使用</legend>{{ radios('works_normally', yes_no, values.works_normally) }}</fieldset>
-    <fieldset class="choices"><legend>是否有遗留问题</legend>{{ radios('has_issue', issue_options, values.has_issue) }}</fieldset>
-    <label>遗留问题（选“有”时必填）<input name="remaining_issue" maxlength="200" value="{{ values.remaining_issue or '' }}"></label>
-    <label>签收人<input name="signer" maxlength="50" value="{{ values.signer or '' }}"></label>
-    <label>签收时间<input type="date" name="signed_on" value="{{ values.signed_on or '' }}"></label>
+  <h2 class="section-gap" id="signoff">客户签收记录</h2>
+  {% if recognized %}
+  <div class="notice{% if not recognized_fields %} notice-error{% endif %}" role="status">
+    {% if recognized_fields %}
+    <p>已从签字工单识别：{% for field in recognized_fields %}{{ signoff_labels[field] }}{% if not loop.last %}、{% endif %}{% endfor %}。识别结果已填入下方并高亮显示，尚未保存，请复核后点击「保存工单」。</p>
+    {% endif %}
+    {% for note in recognized.notes %}<p>{{ note }}</p>{% endfor %}
   </div>
-  <p class="muted section-gap">发起工单时设备状态会改为“维修中”；工单标记“已修复”且无其他未完成工单时恢复为“在用”。“无法修复”不会自动改动设备状态。</p>
+  {% elif order %}
+  <p class="muted">上传客户签字回传的维修工单后，系统会自动识别并填入签收记录，复核后保存。</p>
+  {% endif %}
+  <div class="form-grid">
+    <fieldset{{ mark('works_normally', 'choices') }}><legend>设备是否正常使用</legend>{{ radios('works_normally', yes_no, values.works_normally) }}</fieldset>
+    <fieldset{{ mark('has_issue', 'choices') }}><legend>是否有遗留问题</legend>{{ radios('has_issue', issue_options, values.has_issue) }}</fieldset>
+    <label{{ mark('remaining_issue') }}>遗留问题（选“有”时必填）<input name="remaining_issue" maxlength="200" value="{{ values.remaining_issue or '' }}"></label>
+    <label{{ mark('signer') }}>签收人<input name="signer" maxlength="50" value="{{ values.signer or '' }}"></label>
+    <label{{ mark('signed_on') }}>签收时间<input type="date" name="signed_on" value="{{ values.signed_on or '' }}"></label>
+  </div>
+  <p class="muted section-gap">创建工单时设备状态会改为“维修中”；工单标记“已修复”且无其他未完成工单时恢复为“在用”。“无法修复”不会自动改动设备状态。</p>
   <div class="actions">
-    <button type="submit" class="primary">{{ '保存工单' if order else '发起工单' }}</button>
+    <button type="submit" class="primary">{{ '保存工单' if order else '创建工单' }}</button>
     <a href="{{ url_for('equipment.repairs') }}">返回工单列表</a>
   </div>
 </form>
@@ -75,14 +106,19 @@
   <h2>签字工单归档</h2>
   {% if order.archive_file %}
   <p>已归档：<a href="{{ url_for('equipment.repair_archive_file', order_id=order.id) }}">{{ order.archive_file.rsplit('/', 1)[-1] }}</a></p>
+  <form method="post" action="{{ url_for('equipment.repair_archive_recognize', order_id=order.id) }}" class="actions">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <button type="submit" class="secondary">重新识别签收记录</button>
+  </form>
   {% else %}
   <p class="muted">尚未上传。请下载维修服务单打印，客户签字后扫描或拍照上传。</p>
   {% endif %}
   <form method="post" action="{{ url_for('equipment.repair_archive_upload', order_id=order.id) }}" enctype="multipart/form-data" class="form-grid">
     <input type="hidden" name="csrf" value="{{ session.csrf }}">
-    <label>签字回传件（PDF 或图片，不超过 20 MB）<input type="file" name="archive" accept=".pdf,image/*" required></label>
-    <button type="submit" class="secondary">{{ '替换归档件' if order.archive_file else '上传归档' }}</button>
+    <label>签字回传工单（PDF 或图片，不超过 20 MB）<input type="file" name="archive" accept=".pdf,image/*" required></label>
+    <button type="submit" class="secondary">{{ '替换并重新识别' if order.archive_file else '上传并识别' }}</button>
   </form>
+  <p class="muted">文件保存为 data/equipment/repairs/repairs_voucher_{签收日期}，识别不到签收时间时使用上传当天日期，同名时追加 _2、_3。</p>
 </section>
 {% endif %}
 {% endblock %}

@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import date
 from io import BytesIO
 import json
 from os import environ
@@ -17,6 +18,7 @@ from src.sr_equipment.equipment_db import (
     find_plan, initialize, list_devices, list_inspections, list_plan_items, list_plans, list_repairs, list_vehicles,
 )
 from src.sr_equipment.import_templates import import_device_list
+from src.sr_equipment.voucher_ocr import VoucherResult
 
 
 def image_bytes(fmt, mode="RGB"):
@@ -102,13 +104,59 @@ class EquipmentAppTests(unittest.TestCase):
             self.assertIn(text, sheet)
         self.assertEqual(checked, [1, 0, 1, 0, 0, 1])
 
-        archive_root = self.root / "data" / "equipment" / "repair_orders"
-        self.client.post(f"{path}/archive", data={"csrf": self.csrf, "archive": (BytesIO(b"%PDF-1.4 signed"), "scan.pdf")})
-        self.assertEqual([file.name for file in archive_root.iterdir()], ["WX20240801-01_民航沪1.pdf"])
-        self.client.post(f"{path}/archive", data={"csrf": self.csrf, "archive": (image_bytes("PNG"), "scan.png")})
-        self.assertEqual([file.name for file in archive_root.iterdir()], ["WX20240801-01_民航沪1.jpg"])
+        archive_root = self.root / "data" / "equipment" / "repairs"
+        recognized = VoucherResult(
+            values={"works_normally": "否", "has_issue": "有", "remaining_issue": "偶发重启", "signed_on": "2024-09-11"},
+            order_no="WX20240801-01", serial_no="HP9", notes=[],
+        )
+        with patch("src.sr_equipment.views.recognize_voucher", return_value=recognized) as recognize:
+            uploaded = self.client.post(f"{path}/archive", data={"csrf": self.csrf, "archive": (BytesIO(b"%PDF-1.4 signed"), "scan.pdf")})
+        self.assertEqual(recognize.call_args.kwargs["earliest"], "2024-08-01")
+        self.assertEqual(uploaded.location, f"{path}#signoff")
+        self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240911.pdf"])
+        review = self.client.get(path).get_data(as_text=True)
+        self.assertIn("已从签字工单识别：设备是否正常使用、是否有遗留问题、遗留问题、签收时间", review)
+        self.assertIn('value="偶发重启"', review)
+        self.assertIn('value="2024-09-11"', review)
+        self.assertIn("与本工单设备 HP1 不一致", review)
+        self.assertEqual(list_repairs(self.database)[0]["works_normally"], "是")
+        self.assertNotIn("偶发重启", self.client.get(path).get_data(as_text=True))
+
+        with patch("src.sr_equipment.views.recognize_voucher", return_value=VoucherResult({}, "", "", ["未识别到签收记录，请人工填写。"])):
+            self.client.post(f"{path}/archive", data={"csrf": self.csrf, "archive": (image_bytes("PNG"), "scan.png")})
+            self.assertIn("未识别到签收记录", self.client.get(path).get_data(as_text=True))
+            self.post(f"{path}/archive/recognize")
+        today = date.today().strftime("%Y%m%d")
+        self.assertEqual([file.name for file in archive_root.iterdir()], [f"repairs_voucher_{today}.jpg"])
         with self.client.get(f"{path}/archive") as scan:
             self.assertEqual(scan.mimetype, "image/jpeg")
+
+        reviewed = dict(closed, completed_on="2024-08-10", works_normally="是", has_issue="无", signer="李四")
+        saved = self.post(path, **reviewed, signed_on="2024-09-12")
+        self.assertIn("已按签收时间改名为 repairs_voucher_20240912.jpg", self.client.get(saved.location).get_data(as_text=True))
+        self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240912.jpg"])
+        self.assertEqual(list_repairs(self.database)[0]["archive_file"], "repairs/repairs_voucher_20240912.jpg")
+        self.post(path, **dict(reviewed, signer="王六"), signed_on="2024-09-12")
+        self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240912.jpg"])
+
+    def test_new_repair_filters_devices_by_department_and_type(self):
+        self.login()
+        self.post("/equipment/devices/new", serial_no="A-PAD", department="短驳组", device_type="工业平板")
+        self.post("/equipment/devices/new", serial_no="A-CAM", department="短驳组", device_type="摄像头")
+        self.post("/equipment/devices/new", serial_no="B-PAD", department="仓库", device_type="工业平板")
+        page = self.client.get("/equipment/repairs/new").get_data(as_text=True)
+        self.assertIn("创建维修工单", page)
+        self.assertNotIn("未填写", page)
+        self.assertNotIn("发起", page)
+        self.assertTrue(all(serial in page for serial in ("A-PAD", "A-CAM", "B-PAD")))
+        page = self.client.get("/equipment/repairs/new?department=短驳组&device_type=工业平板").get_data(as_text=True)
+        self.assertIn("A-PAD", page)
+        self.assertNotIn("A-CAM", page)
+        self.assertNotIn("B-PAD", page)
+        failed = self.post("/equipment/repairs/new", department="仓库", device_type="工业平板", reported_on="2024-08-01")
+        self.assertEqual(failed.status_code, 400)
+        self.assertIn("B-PAD", failed.get_data(as_text=True))
+        self.assertNotIn("A-PAD", failed.get_data(as_text=True))
 
     def test_inspection_plan_records_results_and_labelled_photos(self):
         self.login()

@@ -213,8 +213,13 @@ def find_device(database: Path, device_id: int) -> sqlite3.Row | None:
         return connection.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
 
 
-def list_devices(database: Path, q: str = "", department: str = "", status: str = "") -> list[sqlite3.Row]:
+def list_devices(
+    database: Path, q: str = "", department: str = "", status: str = "", device_type: str = "",
+) -> list[sqlite3.Row]:
     clauses, params = [], []
+    if device_type:
+        clauses.append("d.device_type = ?")
+        params.append(device_type)
     if q:
         clauses.append("(" + " OR ".join(f"d.{field} LIKE ?" for field in SEARCH_FIELDS) + ")")
         params += [f"%{q}%"] * len(SEARCH_FIELDS)
@@ -240,6 +245,12 @@ def list_devices(database: Path, q: str = "", department: str = "", status: str 
 def list_departments(database: Path) -> list[str]:
     with connect(database) as connection:
         rows = connection.execute("SELECT DISTINCT department FROM devices WHERE department <> '' ORDER BY department")
+        return [row[0] for row in rows]
+
+
+def list_device_types(database: Path) -> list[str]:
+    with connect(database) as connection:
+        rows = connection.execute("SELECT DISTINCT device_type FROM devices WHERE device_type <> '' ORDER BY device_type")
         return [row[0] for row in rows]
 
 

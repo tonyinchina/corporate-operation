@@ -24,7 +24,8 @@ MAX_LABEL_LENGTH = 20
 JPEG_QUALITY = 90
 UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f\s]+')
 SELECTION_LOCK = Lock()
-REPAIR_ARCHIVE_DIR = "repair_orders"
+REPAIR_VOUCHER_DIR = "repairs"
+REPAIR_VOUCHER_PREFIX = "repairs_voucher"
 
 
 def safe_name(text: str, fallback: str) -> str:
@@ -98,11 +99,12 @@ def convert_to_jpeg(data: bytes, target: Path, name: str) -> None:
     temporary.replace(target)
 
 
-def unique_path(root: Path, folder: str, stem: str, suffix: str, taken: set[str]) -> str:
+def unique_path(root: Path, folder: str, stem: str, suffix: str, taken: set[str], reusable: str = "") -> str:
+    """reusable 是即将被替换的旧文件，可直接复用其文件名。"""
     for index in range(1, 1000):
         name = f"{stem}{'' if index == 1 else f'_{index}'}{suffix}"
         relative = str(PurePosixPath(folder, name))
-        if relative not in taken and not (root / relative).exists():
+        if relative == reusable or (relative not in taken and not (root / relative).exists()):
             taken.add(relative)
             return relative
     raise EquipmentError(f"{stem} 同名文件过多。")
@@ -123,21 +125,31 @@ def save_inspection_photo(root: Path, period: str, plate: str, label: str, day: 
     return relative
 
 
-def save_repair_archive(root: Path, order_no: str, plate: str, file) -> str:
-    """签字回传件：PDF 原样保存，图片统一转为 JPG。"""
-    data = read_upload(file)
-    folder = root / REPAIR_ARCHIVE_DIR
-    folder.mkdir(parents=True, exist_ok=True)
-    stem = f"{order_no}_{safe_name(plate, '无车牌')}"
-    if data.startswith(b"%PDF-"):
-        relative = unique_path(root, REPAIR_ARCHIVE_DIR, stem, ".pdf", set())
-        temporary = root / f"{relative}.tmp"
-        temporary.write_bytes(data)
-        temporary.replace(root / relative)
+def save_repair_voucher(root: Path, day: str, data: bytes, name: str, replacing: str = "") -> str:
+    """签字回传工单保存为 repairs/repairs_voucher_{yyyymmdd}.pdf|jpg：PDF 原样保存，图片转为 JPG。"""
+    stem = f"{REPAIR_VOUCHER_PREFIX}_{day.replace('-', '')}"
+    suffix = ".pdf" if data.startswith(b"%PDF-") else ".jpg"
+    relative = unique_path(root, REPAIR_VOUCHER_DIR, stem, suffix, set(), replacing)
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".jpg":
+        convert_to_jpeg(data, target, name)
         return relative
-    relative = unique_path(root, REPAIR_ARCHIVE_DIR, stem, ".jpg", set())
-    convert_to_jpeg(data, root / relative, file.filename)
+    temporary = target.with_name(f".{target.name}.tmp")
+    temporary.write_bytes(data)
+    temporary.replace(target)
     return relative
+
+
+def rename_repair_voucher(root: Path, relative: str, day: str) -> str:
+    """签收时间复核修改后，把归档件改名为 repairs_voucher_{新日期}，日期未变时返回原路径。"""
+    current = PurePosixPath(relative)
+    stem = f"{REPAIR_VOUCHER_PREFIX}_{day.replace('-', '')}"
+    if re.fullmatch(rf"{re.escape(stem)}(_\d+)?", current.stem):
+        return relative
+    renamed = unique_path(root, REPAIR_VOUCHER_DIR, stem, current.suffix, set())
+    resolve(root, relative).replace(root / renamed)
+    return renamed
 
 
 def resolve(root: Path, relative: str) -> Path:
