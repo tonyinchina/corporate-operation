@@ -2,4 +2,6 @@ PyMuPDF==1.26.7
 pyobjc-framework-Vision==12.1; sys_platform == "darwin"
 Flask>=3.1,<4
 openpyxl==3.1.5
+Pillow==13.0.0
+pillow-heif==1.9.0
 waitress>=3.0.2,<4

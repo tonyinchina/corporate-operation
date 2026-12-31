@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from .equipment_db import (
-    DEVICE_FIELDS, EQUIPMENT_DATABASE, UNRECORDED_RESULT, VEHICLE_FIELDS, EquipmentError, clean_device,
+    DEVICE_FIELDS, EQUIPMENT_DATABASE, REPAIR_STATUSES, UNRECORDED_RESULT, VEHICLE_FIELDS, EquipmentError, clean_device,
     connect, initialize, insert_device, insert_inspection, insert_repair, insert_vehicle, normalize_date,
 )
 
@@ -112,7 +112,10 @@ def import_device_list(database: Path, source: Path, year: int | None, *, seed_v
                 continue
             for reported_on, fault in entries:
                 done = any(word in fault for word in COMPLETED_WORDS)
-                insert_repair(connection, device_id, reported_on, fault, completed_on=reported_on if done else "")
+                insert_repair(
+                    connection, device_id, reported_on, fault, completed_on=reported_on if done else "",
+                    status=REPAIR_STATUSES[2] if done else REPAIR_STATUSES[1],
+                )
                 report["repairs"] += 1
             for quarter in QUARTERS:
                 inspected = (row.get(f"巡检日期（{quarter}）") or "").strip()
@@ -134,11 +137,11 @@ def import_device_list(database: Path, source: Path, year: int | None, *, seed_v
 
 
 def main():
-    parser = argparse.ArgumentParser(description="从设备清单 CSV 导入设备台账、维修记录和巡检记录")
+    parser = argparse.ArgumentParser(description="从设备清单 CSV 导入设备台账、维修工单和巡检记录")
     parser.add_argument("source", type=Path, help="设备清单 CSV")
     parser.add_argument("--db", type=Path, default=EQUIPMENT_DATABASE)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--year", type=int, help="同时导入维修和巡检记录；指定 CSV 中 Q1–Q4 巡检列所属年份")
+    mode.add_argument("--year", type=int, help="同时导入维修工单和巡检记录（归入各季度“例行巡检”计划）；指定 CSV 中 Q1–Q4 巡检列所属年份")
     mode.add_argument("--devices-only", action="store_true", help="只导入设备台账，不导入维修和巡检记录")
     parser.add_argument("--seed-vehicles", action="store_true", help="按车牌号初始化车辆档案，不覆盖已有资料")
     args = parser.parse_args()
@@ -147,7 +150,7 @@ def main():
     except (OSError, UnicodeDecodeError, csv.Error, EquipmentError) as error:
         parser.error(str(error))
     print(f"导入设备 {report['devices']} 台，车辆档案 {report['vehicles']} 辆，"
-          f"维修记录 {report['repairs']} 条，巡检记录 {report['inspections']} 条。")
+          f"维修工单 {report['repairs']} 张，巡检记录 {report['inspections']} 条。")
     for title, key in (("跳过", "skipped"), ("提醒", "warnings")):
         for message in report[key]:
             print(f"[{title}] {message}")

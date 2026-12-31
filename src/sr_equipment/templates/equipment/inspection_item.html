@@ -1,0 +1,74 @@
+{% extends "equipment/layout.html" %}
+{% block title %}{{ item.serial_no }} 巡检 · 企业运营管理系统{% endblock %}
+{% block page %}
+<header class="page-header">
+  <div>
+    <p class="eyebrow"><a href="{{ url_for('equipment.plan_detail', plan_id=item.plan_id, _anchor='items') }}">{{ item.plan_name }}</a> · {{ item.period }}</p>
+    <h1>{{ item.serial_no }}</h1>
+  </div>
+  <p class="muted">当前状态：{{ item.result }}</p>
+</header>
+
+<section class="card">
+  <h2>设备台账</h2>
+  <dl class="details">
+    {% for field, label in fields.items() %}
+    <div><dt>{{ label }}</dt><dd>{{ item[field] or '—' }}</dd></div>
+    {% endfor %}
+    <div><dt>使用状态</dt><dd>{{ item.device_status }}</dd></div>
+  </dl>
+  <p class="section-gap"><a href="{{ url_for('equipment.device_detail', device_id=item.device_id) }}">查看完整台账</a></p>
+</section>
+
+<form method="post" enctype="multipart/form-data" class="card">
+  <input type="hidden" name="csrf" value="{{ session.csrf }}">
+  <h2>巡检结果</h2>
+  <div class="form-grid">
+    <label>状态
+      <select name="result">{% for value in results %}<option{% if item.result == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select>
+    </label>
+    <label>巡检日期<input type="date" name="inspected_on" value="{{ item.inspected_on or today }}"></label>
+    <label>巡检人<input name="inspector" maxlength="50" value="{{ item.inspector }}"></label>
+  </div>
+  <label class="wide">故障原因（异常时必填）<textarea name="findings" rows="2" maxlength="500">{{ item.findings }}</textarea></label>
+
+  <h2 class="section-gap">上传图片</h2>
+  <p class="muted">每行可选择一张或多张图片，同一行的图片使用相同标签；下拉框没有合适标签时，可在“新建标签”中填写，保存后加入标签选项。图片统一转为 JPG，按 {{ item.period }}/{{ (item.plate_no or item.serial_no) }}_标签_巡检日期.jpg 归档，单张不超过 20 MB。</p>
+  <div class="table-wrap"><table class="photo-rows">
+    <thead><tr><th scope="col">图片</th><th scope="col">标签</th><th scope="col">新建标签</th></tr></thead>
+    <tbody>
+    {% for default in rows %}
+    <tr>
+      <td><label><span class="sr-only">第 {{ loop.index }} 组图片</span><input type="file" name="photo_{{ loop.index0 }}" accept="image/*" multiple></label></td>
+      <td><label><span class="sr-only">第 {{ loop.index }} 组标签</span>
+        <select name="label_{{ loop.index0 }}">
+          {% for label in labels %}<option{% if label == default %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </label></td>
+      <td><label><span class="sr-only">第 {{ loop.index }} 组新建标签</span><input name="new_label_{{ loop.index0 }}" maxlength="20" placeholder="如 定位3"></label></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <div class="actions"><button type="submit" class="primary">保存巡检结果</button></div>
+</form>
+
+<section class="card" id="photos">
+  <h2>已上传图片（{{ photos|length }}）</h2>
+  {% if photos %}
+  <ul class="photo-grid">
+    {% for photo in photos %}
+    <li>
+      <a href="{{ url_for('equipment.photo', photo_id=photo.id) }}"><img src="{{ url_for('equipment.photo', photo_id=photo.id) }}" alt="{{ photo.label }}" loading="lazy"></a>
+      <p><strong>{{ photo.label }}</strong></p>
+      <p class="muted file-name">{{ photo.path }}</p>
+      <form method="post" action="{{ url_for('equipment.remove_photo', photo_id=photo.id) }}">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <button type="submit" class="link-button">删除</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="muted">暂无图片。</p>{% endif %}
+</section>
+{% endblock %}

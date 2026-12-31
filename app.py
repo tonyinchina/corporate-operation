@@ -11,6 +11,7 @@ from waitress import serve
 from src.sr_invoice.import_invoices import ARCHIVE_ROOT, DATABASE, INVOICE_ROOT, ROOT, InvoiceError, load_env_file
 from src.sr_invoice.upload import MAX_FILES, MAX_UPLOAD_SIZE
 from src.sr_invoice.views import create_blueprint
+from src.sr_equipment.views import REQUEST_LIMITS as EQUIPMENT_REQUEST_LIMITS
 from src.sr_equipment.views import create_blueprint as create_equipment_blueprint
 
 
@@ -34,7 +35,10 @@ def create_app(
         MAX_CONTENT_LENGTH=16 * 1024,
     )
     app.register_blueprint(create_blueprint(database, folder, archive or database.parent / "invoices", selection_cache))
-    app.register_blueprint(create_equipment_blueprint(equipment_database or database.parent / "equipment.sqlite3"))
+    app.register_blueprint(create_equipment_blueprint(
+        equipment_database or database.parent / "equipment.sqlite3",
+        selection_cache=selection_cache.parent / "equipment_selection.json",
+    ))
 
     @app.before_request
     def protect_routes():
@@ -46,6 +50,8 @@ def create_app(
                 request.max_form_parts = MAX_FILES + 1
             elif request.endpoint == "invoices.review":
                 request.max_content_length = 128 * 1024
+            elif request.endpoint in EQUIPMENT_REQUEST_LIMITS:
+                request.max_content_length, request.max_form_parts = EQUIPMENT_REQUEST_LIMITS[request.endpoint]
             token = session.get("csrf")
             submitted = request.form.get("csrf", "").encode()
             if not token or not compare_digest(token.encode(), submitted):

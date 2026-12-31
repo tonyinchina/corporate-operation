@@ -1,0 +1,40 @@
+{% extends "equipment/layout.html" %}
+{% block title %}新建巡检计划 · 企业运营管理系统{% endblock %}
+{% block page %}
+<header class="page-header"><h1>新建巡检计划</h1></header>
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+<form method="get" class="filters">
+  <label><span class="sr-only">使用部门</span>
+    <select name="department">
+      <option value="">全部部门</option>
+      {% for value in departments %}<option{% if department == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="secondary">按部门筛选设备</button>
+</form>
+<form method="post" class="card">
+  <input type="hidden" name="csrf" value="{{ session.csrf }}">
+  <input type="hidden" name="department" value="{{ department }}">
+  <h2>计划信息</h2>
+  {% include "equipment/_plan_fields.html" %}
+  <h2 class="section-gap">巡检设备（{{ devices|length }}）</h2>
+  <p class="muted">不含已报废设备，默认全选；取消勾选可排除设备。</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">选择</th><th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">设备类型</th><th scope="col">车牌号</th><th scope="col">使用部门</th><th scope="col">使用状态</th><th scope="col">联系人</th></tr></thead>
+    <tbody>
+    {% for device in devices %}
+    <tr>
+      <td><input type="checkbox" name="device_ids" value="{{ device.id }}" id="device-{{ device.id }}"{% if selected is none or device.id in selected %} checked{% endif %}></td>
+      <th scope="row"><label for="device-{{ device.id }}">{{ device.serial_no }}</label></th>
+      <td>{{ device.model or '—' }}</td><td>{{ device.device_type or '—' }}</td><td>{{ device.plate_no or '—' }}</td>
+      <td>{{ device.department or '—' }}</td><td>{{ device.status }}</td><td>{{ device.contact or '—' }}</td>
+    </tr>
+    {% else %}<tr><td colspan="8" class="muted">没有可巡检的设备。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <div class="actions">
+    <button type="submit" class="primary">创建巡检计划</button>
+    <a href="{{ url_for('equipment.inspections') }}">取消</a>
+  </div>
+</form>
+{% endblock %}

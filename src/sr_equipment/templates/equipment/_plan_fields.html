@@ -1,0 +1,8 @@
+<div class="form-grid">
+  <label>计划名称<input name="name" maxlength="100" value="{{ values.name or '' }}" required></label>
+  <label>巡检季度（图片归档子文件夹）<input name="period" value="{{ values.period or '' }}" pattern="\d{4}-[Qq][1-4]" placeholder="2025-Q1，留空按开始日期计算"></label>
+  <label>计划开始日期<input type="date" name="start_on" value="{{ values.start_on or '' }}" required></label>
+  <label>计划结束日期<input type="date" name="end_on" value="{{ values.end_on or '' }}"></label>
+  <label>巡检人<input name="inspector" maxlength="50" value="{{ values.inspector or '' }}"></label>
+</div>
+<label class="wide">备注<textarea name="remark" rows="2" maxlength="500">{{ values.remark or '' }}</textarea></label>

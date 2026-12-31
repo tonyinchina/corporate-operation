@@ -32,3 +32,16 @@ textarea { width: 100%; padding: 8px 16px; font: inherit; color: inherit; border
 .details dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) { .inline-form { flex-wrap: wrap; } }
 @media (max-width: 480px) { .equipment-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.section-header h2 { margin-bottom: 0; }
+.section-gap { margin-top: 24px; }
+.readonly { display: grid; gap: 2px; font-size: 14px; }
+.choices { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin: 0; padding: 0; border: 0; font-size: 14px; }
+.choices legend { width: 100%; margin-bottom: 6px; padding: 0; }
+.choice { display: inline-flex; align-items: center; gap: 6px; }
+.link-button { padding: 0; border: 0; background: none; color: var(--blue); font: inherit; font-size: 14px; text-decoration: underline; cursor: pointer; }
+.photo-rows input[type="file"] { max-width: 100%; }
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
+.photo-grid li { display: grid; gap: 4px; font-size: 14px; }
+.photo-grid img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border: 1px solid var(--hairline); border-radius: 8px; background: var(--pearl); }
+.file-name { font-size: 12px; overflow-wrap: anywhere; }

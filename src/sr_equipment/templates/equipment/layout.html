@@ -8,10 +8,14 @@
       {% set active_tab = request.endpoint %}
       {% if active_tab in ('equipment.device_detail', 'equipment.new_device', 'equipment.edit_device') %}
         {% set active_tab = 'equipment.devices' %}
+      {% elif active_tab in ('equipment.new_repair', 'equipment.repair_detail') %}
+        {% set active_tab = 'equipment.repairs' %}
+      {% elif active_tab in ('equipment.new_plan', 'equipment.plan_detail', 'equipment.inspection_item') %}
+        {% set active_tab = 'equipment.inspections' %}
       {% elif active_tab == 'equipment.vehicle_form' %}
         {% set active_tab = 'equipment.vehicles' %}
       {% endif %}
-      {% for endpoint, label in [('equipment.devices', '设备台账'), ('equipment.repairs', '维修记录'), ('equipment.inspections', '例行巡检'), ('equipment.vehicles', '车辆管理')] %}
+      {% for endpoint, label in [('equipment.devices', '设备台账'), ('equipment.repairs', '维修工单'), ('equipment.inspections', '巡检计划'), ('equipment.vehicles', '车辆管理')] %}
       <a href="{{ url_for(endpoint) }}"{% if active_tab == endpoint %} aria-current="{{ 'page' if request.endpoint == endpoint else 'location' }}"{% endif %}>{{ label }}</a>
       {% endfor %}
     </nav>

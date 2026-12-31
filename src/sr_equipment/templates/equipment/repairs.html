@@ -1,9 +1,15 @@
 {% extends "equipment/layout.html" %}
-{% block title %}维修记录 · 企业运营管理系统{% endblock %}
+{% block title %}维修工单 · 企业运营管理系统{% endblock %}
 {% block page %}
-<header class="page-header"><h1>维修记录</h1></header>
-<form method="get" class="filters">
-  <label><span class="sr-only">维修状态</span>
+<header class="page-header">
+  <h1>维修工单</h1>
+  <a class="primary" href="{{ url_for('equipment.new_repair') }}">发起维修工单</a>
+</header>
+<form method="get" class="filters" role="search">
+  <label class="grow"><span class="sr-only">关键字</span>
+    <input type="search" name="q" value="{{ q }}" placeholder="工单号、序列号、车牌号、报修人、故障现象">
+  </label>
+  <label><span class="sr-only">修复状态</span>
     <select name="status">
       <option value="">全部状态</option>
       {% for value in statuses %}<option{% if status == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
@@ -11,21 +17,24 @@
   </label>
   <button type="submit" class="secondary">筛选</button>
 </form>
-<p class="muted">共 {{ repairs|length }} 条。新维修记录请在设备详情页登记。</p>
+<p class="muted">共 {{ repairs|length }} 张工单。</p>
 <div class="table-wrap"><table>
   <thead><tr>
-    <th scope="col">报修日期</th><th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">车牌号</th>
-    <th scope="col">使用部门</th><th scope="col">故障描述</th><th scope="col">处理方式</th><th scope="col">完成日期</th><th scope="col">状态</th>
+    <th scope="col">工单号</th><th scope="col">报修时间</th><th scope="col">设备序列号</th><th scope="col">车牌号</th>
+    <th scope="col">客户名称</th><th scope="col">报修人</th><th scope="col">故障现象</th><th scope="col">修复状态</th>
+    <th scope="col">修复日期</th><th scope="col">签字件</th>
   </tr></thead>
   <tbody>
   {% for repair in repairs %}
   <tr>
+    <th scope="row"><a href="{{ url_for('equipment.repair_detail', order_id=repair.id) }}">{{ repair.order_no }}</a></th>
     <td>{{ repair.reported_on }}</td>
     <td><a href="{{ url_for('equipment.device_detail', device_id=repair.device_id, _anchor='repairs') }}">{{ repair.serial_no }}</a></td>
-    <td>{{ repair.model or '—' }}</td><td>{{ repair.plate_no or '—' }}</td><td>{{ repair.department or '—' }}</td>
-    <td>{{ repair.fault }}</td><td>{{ repair.action or '—' }}</td><td>{{ repair.completed_on or '—' }}</td><td>{{ repair.status }}</td>
+    <td>{{ repair.plate_no or '—' }}</td><td>{{ repair.customer or '—' }}</td><td>{{ repair.reporter or '—' }}</td>
+    <td>{{ repair.fault }}</td><td>{{ repair.status }}</td><td>{{ repair.completed_on or '—' }}</td>
+    <td>{{ '已归档' if repair.archive_file else '—' }}</td>
   </tr>
-  {% else %}<tr><td colspan="9" class="muted">暂无维修记录。</td></tr>{% endfor %}
+  {% else %}<tr><td colspan="10" class="muted">暂无维修工单。</td></tr>{% endfor %}
   </tbody>
 </table></div>
 {% endblock %}
