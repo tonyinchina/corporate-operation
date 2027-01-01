@@ -1,22 +1,45 @@
 {% extends "equipment/layout.html" %}
-{% set heading = '编辑设备' if device else '新增设备' %}
+{% from "equipment/plate_picker.html" import plate_picker %}
+{% set heading = '编辑设备台账' if device else '新增设备' %}
 {% block title %}{{ heading }} · 企业运营管理系统{% endblock %}
+{% block styles %}{{ super() }}{% if device %}
+<script defer src="{{ url_for('equipment.static', filename='plate_picker.js') }}"></script>{% endif %}{% endblock %}
 {% block page %}
 <h1>{{ heading }}</h1>
 {% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
 <form method="post" class="card">
   <input type="hidden" name="csrf" value="{{ session.csrf }}">
   <div class="form-grid">
-    {% for field, label in fields.items() if field not in ('status', 'network', 'installed_on', 'remark') %}
+    {% for field, label in fields.items() if field not in ('status', 'network', 'installed_on', 'remark') and not (device and field in ('vehicle_type', 'contact', 'phone')) %}
+    {% if field == 'device_category' %}
+    <label>{{ label }}
+      <select name="{{ field }}">{% for value in categories %}<option{% if values.get(field) == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select>
+    </label>
+    {% elif device and field == 'device_type' %}
+    <label>{{ label }}
+      <select name="device_type">
+        <option value="">未填写</option>
+        {% if device.device_type and device.device_type not in device_types %}
+        <option value="{{ device.device_type }}"{% if values.device_type == device.device_type %} selected{% endif %}>{{ device.device_type }}（当前值）</option>
+        {% endif %}
+        {% for value in device_types %}<option{% if values.device_type == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select>
+    </label>
+    {% elif device and field == 'plate_no' %}
+    {{ plate_picker('device-plate', values.plate_no, vehicles, 'device-department', device.department if not device.plate_no else '') }}
+    {% elif device and field == 'department' %}
+    <label>{{ label }}<input id="device-department" value="{{ values.department or '' }}" readonly></label>
+    {% else %}
     <label>{{ label }}{% if field == 'serial_no' %}（必填）{% endif %}
       <input name="{{ field }}" value="{{ values.get(field) or '' }}" maxlength="200"{% if field == 'serial_no' %} required{% endif %}>
     </label>
+    {% endif %}
     {% endfor %}
     <label>首次安装日期<input type="date" name="installed_on" value="{{ values.get('installed_on') or '' }}"></label>
     <label>使用状态
       <select name="status">{% for value in statuses %}<option{% if values.get('status') == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select>
     </label>
-    <label>内网/外网
+    <label>网络模式
       <select name="network">
         <option value="">未填写</option>
         {% for value in networks %}<option{% if values.get('network') == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
@@ -26,7 +49,8 @@
   <label class="wide">备注<textarea name="remark" rows="4" maxlength="2000">{{ values.get('remark') or '' }}</textarea></label>
   <div class="actions">
     <button type="submit" class="primary">保存</button>
-    <a href="{{ url_for('equipment.device_detail', device_id=device.id) if device else url_for('equipment.devices') }}">取消</a>
+    {% if device %}<button type="reset" class="secondary">重置</button>{% endif %}
+    <a{% if device %} class="secondary"{% endif %} href="{{ url_for('equipment.device_detail', device_id=device.id) if device else url_for('equipment.devices') }}">取消</a>
   </div>
 </form>
 {% endblock %}

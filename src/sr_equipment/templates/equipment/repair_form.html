@@ -1,4 +1,5 @@
 {% extends "equipment/layout.html" %}
+{% from "equipment/plate_picker.html" import plate_picker %}
 {% set recognized_fields = recognized.fields if recognized else [] %}
 {% set edit_report = not order or section == 'report' %}
 {% set edit_repair = order and (section == 'repair' or (not section and not signoff_ready)) %}
@@ -24,7 +25,8 @@
 {% endmacro %}
 {% macro mark(field, base="") %}{% set classes = [base, 'recognized' if field in recognized_fields else '']|select|join(' ') %}{% if classes %} class="{{ classes }}"{% endif %}{% endmacro %}
 {% block title %}工单详情{% if order %} {{ order.order_no }}{% endif %} · 企业运营管理系统{% endblock %}
-{% block styles %}{{ super() }}{% if editing %}
+{% block styles %}{{ super() }}{% if edit_report %}
+<script defer src="{{ url_for('equipment.static', filename='plate_picker.js') }}"></script>{% endif %}{% if editing %}
 <script defer src="{{ url_for('equipment.static', filename='repair_form.js') }}"></script>{% endif %}{% endblock %}
 {% block page %}
 <header class="page-header">
@@ -87,21 +89,7 @@
       </select>
     </label>
     {% endif %}
-    <div class="plate-picker" id="plate-picker">
-      <label for="repair-plate">车牌号</label>
-      <div class="plate-picker-control">
-        <input id="repair-plate" name="plate_no" maxlength="200" value="{{ values.plate_no or '' }}" placeholder="选择车辆或手动输入">
-        <details hidden>
-          <summary class="secondary">选择车辆</summary>
-          <div class="plate-picker-list">
-            {% for vehicle in vehicles %}
-            <button type="button" class="plate-option" data-plate="{{ vehicle.plate_no }}"><span>{{ vehicle.plate_no }}</span><span class="muted">{{ vehicle.department or '未填写归属部门' }}</span></button>
-            {% endfor %}
-            <p class="muted" role="status">暂无匹配车辆，可手动输入车牌号。</p>
-          </div>
-        </details>
-      </div>
-    </div>
+    {{ plate_picker('repair-plate', values.plate_no, vehicles) }}
     <label>客户名称
       <select name="customer">
         <option value="">{{ '请选择客户名称' if customers else '暂无选项，请在右侧新建' }}</option>

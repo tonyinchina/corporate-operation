@@ -1,0 +1,20 @@
+{% macro plate_picker(input_id, plate_no, vehicles, department_target='', unassigned_department='') %}
+<div class="plate-picker" id="plate-picker"{% if department_target %} data-department-target="{{ department_target }}"{% endif %}>
+  <label for="{{ input_id }}">车牌号</label>
+  <div class="plate-picker-control">
+    <input id="{{ input_id }}" name="plate_no" maxlength="200" value="{{ plate_no or '' }}" placeholder="{{ '请选择车辆' if department_target else '选择车辆或手动输入' }}"{% if department_target %} readonly{% endif %}>
+    <details hidden>
+      <summary class="secondary">选择车辆</summary>
+      <div class="plate-picker-list">
+        {% if department_target %}
+        <button type="button" class="plate-option" data-plate="" data-department="{{ unassigned_department }}"><span>不关联车辆</span></button>
+        {% endif %}
+        {% for vehicle in vehicles %}
+        <button type="button" class="plate-option" data-plate="{{ vehicle.plate_no }}"{% if department_target %} data-department="{{ vehicle.department }}"{% endif %}><span>{{ vehicle.plate_no }}</span><span class="muted">{{ vehicle.department or '未填写归属部门' }}</span></button>
+        {% endfor %}
+        <p class="muted" role="status">{{ '暂无匹配车辆。' if department_target else '暂无匹配车辆，可手动输入车牌号。' }}</p>
+      </div>
+    </details>
+  </div>
+</div>
+{% endmacro %}

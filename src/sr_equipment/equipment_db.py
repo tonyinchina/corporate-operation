@@ -10,19 +10,23 @@ EQUIPMENT_DATABASE = ROOT / "data/equipment.sqlite3"
 
 # 键为数据库列，值为设备清单 CSV 的列名；表单与导入共用
 DEVICE_FIELDS = {
-    "serial_no": "设备序列号", "model": "设备型号", "device_type": "设备类型",
-    "plate_no": "车牌号", "vehicle_type": "车辆类型", "department": "设备使用部门",
-    "status": "使用状态", "installed_on": "首次安装日期", "iot_card": "物联网卡号",
+    "serial_no": "设备序列号", "model": "设备型号", "device_type": "设备类型", "device_category": "设备类别",
+    "status": "使用状态", "vehicle_type": "车辆类型", "department": "设备使用部门",
+    "plate_no": "车牌号", "installed_on": "首次安装日期", "iot_card": "物联网卡号",
     "old_iot_card": "原物联网卡号", "old_plate_no": "原车牌号", "network": "内网/外网",
     "project": "归属项目", "contract_no": "PACTL合同编号", "cost_center_asset": "成本中心（固资）",
-    "cost_center_traffic": "成本中心（流量费）", "traffic_department": "流量费用归属部门",
+    "traffic_department": "流量费用归属部门",
     "terminal_id": "终端ID", "vehicle_id": "车辆ID", "contact": "联系人", "phone": "联系电话",
     "remark": "备注",
 }
 DEVICE_STATUSES = ("在用", "维修中", "备用", "报废")
+DEVICE_CATEGORIES = ("车载设备", "非车载设备")
+DEVICE_CATEGORY_COLUMN = (
+    "device_category TEXT NOT NULL DEFAULT '车载设备' CHECK (device_category IN ('车载设备', '非车载设备'))"
+)
 VEHICLE_FIELDS = {
     "plate_no": "车牌号", "vehicle_type": "车辆类型", "department": "归属部门",
-    "contact": "联系人", "phone": "联系电话",
+    "contact": "联系人", "phone": "联系电话", "in_service": "是否在用",
 }
 NETWORKS = ("内网", "外网")
 REPAIR_STATUSES = ("待接修", "维修中", "已修复", "无法修复")
@@ -45,11 +49,14 @@ class EquipmentError(ValueError):
 def _device_columns() -> str:
     special = {
         "serial_no": "serial_no TEXT NOT NULL UNIQUE CHECK (serial_no <> '')",
+        "device_category": DEVICE_CATEGORY_COLUMN,
         "status": "status TEXT NOT NULL DEFAULT '在用' CHECK (status IN ('在用', '维修中', '备用', '报废'))",
         "network": "network TEXT NOT NULL DEFAULT '' CHECK (network IN ('', '内网', '外网'))",
     }
     return ",\n  ".join(special.get(field, f"{field} TEXT NOT NULL DEFAULT ''") for field in DEVICE_FIELDS)
 
+
+VEHICLE_IN_SERVICE_COLUMN = "in_service TEXT NOT NULL DEFAULT '是' CHECK (in_service IN ('是', '否'))"
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS devices (
@@ -64,7 +71,8 @@ CREATE TABLE IF NOT EXISTS vehicles (
   vehicle_type TEXT NOT NULL DEFAULT '',
   department TEXT NOT NULL DEFAULT '',
   contact TEXT NOT NULL DEFAULT '',
-  phone TEXT NOT NULL DEFAULT ''
+  phone TEXT NOT NULL DEFAULT '',
+  {VEHICLE_IN_SERVICE_COLUMN}
 );
 """
 REPAIR_ORDER_SCHEMA = """
@@ -150,6 +158,12 @@ def initialize(database: Path) -> None:
     with connect(database) as connection:
         connection.executescript(SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
+        device_columns = {row["name"] for row in connection.execute("PRAGMA table_info(devices)")}
+        if "device_category" not in device_columns:
+            connection.execute(f"ALTER TABLE devices ADD COLUMN {DEVICE_CATEGORY_COLUMN}")
+        vehicle_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vehicles)")}
+        if "in_service" not in vehicle_columns:
+            connection.execute(f"ALTER TABLE vehicles ADD COLUMN {VEHICLE_IN_SERVICE_COLUMN}")
         columns = {row["name"]: row for row in connection.execute("PRAGMA table_info(repair_orders)")}
         if "plate_no" not in columns:
             connection.execute("ALTER TABLE repair_orders ADD COLUMN plate_no TEXT NOT NULL DEFAULT ''")
@@ -214,11 +228,14 @@ def clean_device(form) -> dict[str, str]:
     values = {field: (form.get(field) or "").strip() for field in DEVICE_FIELDS}
     if not values["serial_no"]:
         raise EquipmentError("设备序列号不能为空。")
+    values["device_category"] = values["device_category"] or DEVICE_CATEGORIES[0]
+    if values["device_category"] not in DEVICE_CATEGORIES:
+        raise EquipmentError(f"设备类别无效：{values['device_category']}")
     values["status"] = values["status"] or DEVICE_STATUSES[0]
     if values["status"] not in DEVICE_STATUSES:
         raise EquipmentError(f"使用状态无效：{values['status']}")
     if values["network"] not in ("", *NETWORKS):
-        raise EquipmentError(f"内网/外网取值无效：{values['network']}")
+        raise EquipmentError(f"网络模式取值无效：{values['network']}")
     values["installed_on"] = normalize_date(values["installed_on"], "首次安装日期")
     return values
 
@@ -299,9 +316,10 @@ def list_device_types(database: Path) -> list[str]:
         return [row[0] for row in rows]
 
 
-def list_vehicles(database: Path) -> list[sqlite3.Row]:
+def list_vehicles(database: Path, *, in_service_only: bool = False) -> list[sqlite3.Row]:
+    condition = "WHERE in_service = '是'" if in_service_only else ""
     with connect(database) as connection:
-        return connection.execute("SELECT * FROM vehicles ORDER BY department, plate_no").fetchall()
+        return connection.execute(f"SELECT * FROM vehicles {condition} ORDER BY department, plate_no").fetchall()
 
 
 def find_vehicle(database: Path, vehicle_id: int) -> sqlite3.Row | None:
@@ -311,22 +329,27 @@ def find_vehicle(database: Path, vehicle_id: int) -> sqlite3.Row | None:
 
 def insert_vehicle(connection: sqlite3.Connection, values: dict[str, str]) -> bool:
     cursor = connection.execute(
-        """INSERT INTO vehicles (plate_no, vehicle_type, department, contact, phone)
-           VALUES (:plate_no, :vehicle_type, :department, :contact, :phone)
+        """INSERT INTO vehicles (plate_no, vehicle_type, department, contact, phone, in_service)
+           VALUES (:plate_no, :vehicle_type, :department, :contact, :phone, :in_service)
            ON CONFLICT(plate_no) DO NOTHING""",
-        values,
+        {"in_service": "是", **values},
     )
     return cursor.rowcount == 1
 
 
 def save_vehicle(database: Path, form, vehicle_id: int | None = None) -> None:
-    values = {field: (form.get(field) or "").strip() for field in VEHICLE_FIELDS}
+    values = {field: (form.get(field) or "").strip() for field in VEHICLE_FIELDS if field != "in_service"}
     values["plate_no"] = values["plate_no"].upper()
     if not values["plate_no"]:
         raise EquipmentError("车牌号不能为空。")
-    for field, label in VEHICLE_FIELDS.items():
-        if len(values[field]) > 200:
-            raise EquipmentError(f"{label}不能超过 200 个字符。")
+    for field, value in values.items():
+        if len(value) > 200:
+            raise EquipmentError(f"{VEHICLE_FIELDS[field]}不能超过 200 个字符。")
+    if "in_service" in form:
+        in_service = (form.get("in_service") or "").strip()
+        if in_service not in YES_NO:
+            raise EquipmentError("是否在用只能选择“是”或“否”。")
+        values["in_service"] = in_service
     with connect(database) as connection:
         if vehicle_id is None:
             if insert_vehicle(connection, values):
@@ -335,8 +358,9 @@ def save_vehicle(database: Path, form, vehicle_id: int | None = None) -> None:
             try:
                 cursor = connection.execute(
                     """UPDATE vehicles SET plate_no = :plate_no, vehicle_type = :vehicle_type,
-                       department = :department, contact = :contact, phone = :phone WHERE id = :id""",
-                    dict(values, id=vehicle_id),
+                       department = :department, contact = :contact, phone = :phone,
+                       in_service = COALESCE(:in_service, in_service) WHERE id = :id""",
+                    {"in_service": None, **values, "id": vehicle_id},
                 )
             except sqlite3.IntegrityError as error:
                 if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:

@@ -44,7 +44,7 @@ def seed_vehicle_list(connection, rows: list[dict], report: dict) -> None:
     for plate, entries in by_plate.items():
         choices = {
             field: list(dict.fromkeys(filter(None, ((row.get(DEVICE_FIELDS[field]) or "").strip() for row in entries))))
-            for field in VEHICLE_FIELDS if field != "plate_no"
+            for field in ("vehicle_type", "department", "contact", "phone")
         }
         contacts = [
             ((row.get(DEVICE_FIELDS["contact"]) or "").strip(), (row.get(DEVICE_FIELDS["phone"]) or "").strip())

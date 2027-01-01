@@ -8,7 +8,7 @@ from flask import (
 )
 
 from .equipment_db import (
-    DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, ISSUE_OPTIONS, NETWORKS, PENDING_RESULT, PERIOD_PATTERN,
+    DEVICE_CATEGORIES, DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, ISSUE_OPTIONS, NETWORKS, PENDING_RESULT, PERIOD_PATTERN,
     REPAIR_STATUSES, SIGNOFF_FIELDS, VEHICLE_FIELDS, YES_NO, EquipmentError, add_photo, add_plan_devices, clean_device, connect,
     create_plan, delete_photo, delete_repair, delete_vehicle, find_device, find_item, find_photo, find_plan, find_repair,
     find_vehicle, initialize, list_departments, list_device_types, list_devices, list_inspections, list_periods, list_photos,
@@ -16,8 +16,8 @@ from .equipment_db import (
     save_device, save_repair, save_vehicle, set_repair_archive, update_plan,
 )
 from .equipment_files import (
-    MAX_IMAGE_SIZE, clean_label, load_customers, load_photo_labels, read_upload, remove_file, resolve, save_inspection_photo,
-    rename_repair_voucher, save_repair_voucher,
+    MAX_IMAGE_SIZE, clean_label, load_customers, load_photo_labels, load_selection, read_upload, remove_file, resolve,
+    save_inspection_photo, rename_repair_voucher, save_repair_voucher,
 )
 from .excel_pdf import xlsx_to_pdf
 from .repair_form import fill_repair_order
@@ -107,19 +107,51 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
         return send_file(path, **options)
 
     def device_form(device):
-        values = dict(device) if device else {"status": DEVICE_STATUSES[0]}
+        values = dict(device) if device else {"status": DEVICE_STATUSES[0], "device_category": DEVICE_CATEGORIES[0]}
+        device_types, vehicles = [], {}
+        if device is not None:
+            try:
+                device_types = load_selection(selection_cache, "device_type", tuple(list_device_types(database)))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError, EquipmentError):
+                current_app.logger.exception("Cannot read or write equipment selection cache")
+                abort(500, description="无法读取或写入设备类型选项缓存，请检查 cache/equipment_selection.json。")
+            vehicles = {vehicle["plate_no"].upper(): vehicle for vehicle in list_vehicles(database, in_service_only=True)}
+            vehicle = vehicles.get(device["plate_no"].upper())
+            if vehicle is not None:
+                values["department"] = vehicle["department"]
         error = None
         if request.method == "POST":
+            submitted = request.form.to_dict()
             try:
-                device_id = save_device(database, clean_device(request.form), device["id"] if device else None)
+                if device is not None:
+                    device_type = submitted.get("device_type", device["device_type"]).strip()
+                    plate_no = submitted.get("plate_no", device["plate_no"]).strip()
+                    vehicle = vehicles.get(plate_no.upper())
+                    same_plate = plate_no.upper() == device["plate_no"].upper()
+                    submitted["device_type"] = device_type
+                    if vehicle is not None:
+                        submitted.update(plate_no=vehicle["plate_no"], department=vehicle["department"])
+                    elif same_plate:
+                        submitted.update(plate_no=device["plate_no"], department=device["department"])
+                    else:
+                        submitted.update(plate_no="", department="")
+                    if plate_no and vehicle is None and not same_plate:
+                        raise EquipmentError("请选择在用车辆。")
+                    if device_type and device_type != device["device_type"] and device_type not in device_types:
+                        raise EquipmentError("请从配置选项中选择设备类型。")
+                cleaned = clean_device(submitted)
+                if device is not None:
+                    cleaned.update(vehicle_type=device["vehicle_type"], contact=device["contact"], phone=device["phone"])
+                device_id = save_device(database, cleaned, device["id"] if device else None)
             except EquipmentError as exc:
-                values, error = request.form, str(exc)
+                values, error = submitted, str(exc)
             else:
                 flash("设备台账已保存。")
                 return redirect(url_for("equipment.device_detail", device_id=device_id), code=303)
         page = render_template(
             "equipment/device_form.html", device=device, values=values, error=error,
-            fields=DEVICE_FIELDS, statuses=DEVICE_STATUSES, networks=NETWORKS,
+            fields=DEVICE_FIELDS, categories=DEVICE_CATEGORIES, statuses=DEVICE_STATUSES, networks=NETWORKS,
+            device_types=device_types, vehicles=vehicles.values(),
         )
         return (page, 400) if error else page
 
@@ -199,7 +231,7 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
             filters=filters, departments=list_departments(database), device_types=list_device_types(database),
             statuses=REPAIR_STATUSES, yes_no=YES_NO, issue_options=ISSUE_OPTIONS, recognized=recognized,
             signoff_labels=SIGNOFF_LABELS, customers=customers, signoff_ready=signoff_ready,
-            vehicles=list_vehicles(database) if edit_report else [], section=section,
+            vehicles=list_vehicles(database, in_service_only=True) if edit_report else [], section=section,
         )
         return (page, 400) if error else page
 
@@ -576,6 +608,7 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
                 return redirect(url_for("equipment.vehicles"), code=303)
         page = render_template(
             "equipment/vehicle_form.html", vehicle=vehicle, values=values, error=error, fields=VEHICLE_FIELDS,
+            yes_no=YES_NO,
         )
         return (page, 400) if error else page
 

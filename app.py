@@ -62,7 +62,7 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         script_policy = "script-src 'self'; " if request.blueprint == "invoices" or request.endpoint in (
-            "equipment.repairs", "equipment.repair_detail", "equipment.new_repair",
+            "equipment.repairs", "equipment.repair_detail", "equipment.new_repair", "equipment.edit_device",
         ) else ""
         frame_policy = "frame-src 'self'; " if request.endpoint == "invoices.original_view" else ""
         frame_ancestors = "'self'" if request.endpoint == "invoices.original" else "'none'"

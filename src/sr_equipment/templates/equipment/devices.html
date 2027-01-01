@@ -26,18 +26,18 @@
 <p class="muted">共 {{ devices|length }} 台设备</p>
 <div class="table-wrap"><table>
   <thead><tr>
-    <th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">设备类型</th><th scope="col">车牌号</th>
+    <th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">设备类型</th><th scope="col">设备类别</th><th scope="col">车牌号</th>
     <th scope="col">使用部门</th><th scope="col">使用状态</th><th scope="col">首次安装</th><th scope="col">待修</th><th scope="col">最近巡检</th>
   </tr></thead>
   <tbody>
   {% for device in devices %}
   <tr>
     <th scope="row"><a href="{{ url_for('equipment.device_detail', device_id=device.id) }}">{{ device.serial_no }}</a></th>
-    <td>{{ device.model or '—' }}</td><td>{{ device.device_type or '—' }}</td><td>{{ device.plate_no or '—' }}</td>
+    <td>{{ device.model or '—' }}</td><td>{{ device.device_type or '—' }}</td><td>{{ device.device_category }}</td><td>{{ device.plate_no or '—' }}</td>
     <td>{{ device.department or '—' }}</td><td>{{ device.status }}</td><td>{{ device.installed_on or '—' }}</td>
     <td>{{ device.open_repairs or '—' }}</td><td>{{ device.last_inspected or '—' }}</td>
   </tr>
-  {% else %}<tr><td colspan="9" class="muted">暂无设备。</td></tr>{% endfor %}
+  {% else %}<tr><td colspan="10" class="muted">暂无设备。</td></tr>{% endfor %}
   </tbody>
 </table></div>
 {% endblock %}

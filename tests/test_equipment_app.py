@@ -74,6 +74,143 @@ class EquipmentAppTests(unittest.TestCase):
         [device] = list_devices(self.database)
         self.assertEqual(device["installed_on"], "2023-08-01")
 
+    def test_device_category_and_detail_fields(self):
+        self.login()
+        new_path = "/equipment/devices/new"
+        form = self.client.get(new_path).get_data(as_text=True)
+        self.assertIn('<select name="device_category"><option selected>车载设备</option><option>非车载设备</option>', form)
+        data = {
+            "serial_no": "SN-2", "vehicle_type": "牵引车", "department": "作业部", "contact": "联系人甲", "phone": "01234",
+        }
+        invalid = self.post(new_path, **data, device_category="未知类别")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("设备类别无效", invalid.get_data(as_text=True))
+        self.assertEqual(list_devices(self.database), [])
+        created = self.post(new_path, **data)
+        self.assertEqual(created.status_code, 303)
+        detail_path = created.location
+        detail = self.client.get(detail_path).get_data(as_text=True)
+        self.assertIn("<h2>设备信息</h2>", detail)
+        self.assertNotIn("<h2>设备台账</h2>", detail)
+        self.assertIn("<dt>设备类别</dt><dd>车载设备</dd>", detail)
+        labels = re.findall(r"<dt>([^<]+)</dt>", detail)
+        self.assertEqual(labels[3:6], ["使用状态", "车牌号", "首次安装日期"])
+        self.assertIn("网络模式", labels)
+        self.assertNotIn("内网/外网", labels)
+        for label in ("联系人", "联系电话", "车辆类型", "设备使用部门"):
+            self.assertNotIn(f"<dt>{label}</dt>", detail)
+        self.assertIn('<td colspan="6" class="muted">暂无维修工单。', detail)
+
+        edit_path = f"{detail_path}/edit"
+        self.assertEqual(self.post(edit_path, **data, device_category="非车载设备").status_code, 303)
+        edit = self.client.get(edit_path).get_data(as_text=True)
+        self.assertIn('<option selected>非车载设备</option>', edit)
+        detail = self.client.get(detail_path).get_data(as_text=True)
+        self.assertIn("<dt>设备类别</dt><dd>非车载设备</dd>", detail)
+        listing = self.client.get("/equipment").get_data(as_text=True)
+        self.assertIn('<th scope="col">设备类别</th>', listing)
+        self.assertIn("<td>非车载设备</td>", listing)
+
+    def test_device_edit_uses_configured_types_and_active_vehicles(self):
+        self.login()
+        created = self.post(
+            "/equipment/devices/new", serial_no="D1", device_type="原设备类型", plate_no="OLD",
+            vehicle_type="牵引车", department="原部门", contact="原联系人", phone="0123",
+        )
+        path = f"{created.location}/edit"
+        self.post("/equipment/vehicles/new", plate_no="ACTIVE", department="作业部")
+        self.post("/equipment/vehicles/new", plate_no="OLD", department="停用部门", in_service="否")
+        self.post("/equipment/vehicles/new", plate_no="INACTIVE", department="停用部门", in_service="否")
+
+        cache = self.root / "cache" / "equipment_selection.json"
+        self.client.get(path)
+        selection = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(selection["device_type"], ["原设备类型"])
+        selection["device_type"] = ["配置设备类型"]
+        cache.write_text(json.dumps(selection, ensure_ascii=False), encoding="utf-8")
+        response = self.client.get(path)
+        self.assertIn("script-src 'self';", response.headers["Content-Security-Policy"])
+        form = response.get_data(as_text=True)
+        self.assertRegex(
+            form,
+            r'<button type="submit" class="primary">保存</button>\s*'
+            r'<button type="reset" class="secondary">重置</button>\s*'
+            rf'<a class="secondary" href="{created.location}">取消</a>',
+        )
+        self.assertIn('<select name="device_type">', form)
+        self.assertIn("<option>配置设备类型</option>", form)
+        self.assertIn('<option value="原设备类型" selected>', form)
+        self.assertIn('data-plate="ACTIVE" data-department="作业部"><span>ACTIVE</span><span class="muted">作业部</span>', form)
+        for option in ("OLD", "INACTIVE"):
+            self.assertNotIn(f'data-plate="{option}"', form)
+        self.assertIn('value="OLD" placeholder="请选择车辆" readonly', form)
+        self.assertIn('id="device-department" value="原部门" readonly', form)
+        self.assertIn("网络模式", form)
+        for field in ("vehicle_type", "contact", "phone", "department"):
+            self.assertNotIn(f'name="{field}"', form)
+
+        preserved = self.post(path, serial_no="D1", device_type="原设备类型", plate_no="OLD", department="伪造部门")
+        self.assertEqual(preserved.status_code, 303)
+        device = list_devices(self.database)[0]
+        self.assertEqual((device["plate_no"], device["department"]), ("OLD", "原部门"))
+        self.assertEqual(device["vehicle_type"], "牵引车")
+        invalid = self.post(path, serial_no="D1", device_type="配置设备类型", plate_no="INACTIVE")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("请选择在用车辆", invalid.get_data(as_text=True))
+        self.assertEqual(self.post(path, serial_no="D1", device_type="任意类型", plate_no="ACTIVE").status_code, 400)
+        saved = self.post(
+            path, serial_no="D1", device_type="配置设备类型", plate_no="active",
+            vehicle_type="伪造车辆类型", department="伪造部门", contact="伪造联系人", phone="9999",
+        )
+        self.assertEqual(saved.status_code, 303)
+        device = list_devices(self.database)[0]
+        self.assertEqual((device["device_type"], device["plate_no"], device["department"]), ("配置设备类型", "ACTIVE", "作业部"))
+        self.assertEqual((device["contact"], device["phone"]), ("原联系人", "0123"))
+        self.assertEqual(device["vehicle_type"], "牵引车")
+        self.assertEqual(self.post(path, serial_no="D1", device_type="配置设备类型", plate_no="").status_code, 303)
+        device = list_devices(self.database)[0]
+        self.assertEqual((device["plate_no"], device["department"]), ("", ""))
+
+    def test_device_remark_is_last_and_legacy_traffic_cost_center_is_not_used(self):
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE devices ADD COLUMN cost_center_traffic TEXT NOT NULL DEFAULT ''")
+            connection.execute(
+                "INSERT INTO devices (serial_no, cost_center_traffic, created_at, updated_at) "
+                "VALUES ('LEGACY', '原流量成本', '2024-01-01', '2024-01-01')"
+            )
+        self.login()
+        [device] = list_devices(self.database)
+        path = f"/equipment/devices/{device['id']}"
+        remark = "第一行\n\n第二行 <待确认>"
+        saved = self.post(f"{path}/edit", serial_no="LEGACY", remark=remark, cost_center_traffic="不应写入")
+        self.assertEqual(saved.status_code, 303)
+        detail = self.client.get(path).get_data(as_text=True)
+        self.assertNotIn("成本中心（流量费）", detail)
+        self.assertNotIn("原流量成本", detail)
+        self.assertRegex(
+            detail,
+            r'<div class="device-remark"><dt>备注</dt><dd>第一行\n\n第二行 &lt;待确认&gt;</dd></div>\s*</dl>',
+        )
+        for form_path in ("/equipment/devices/new", f"{path}/edit"):
+            form = self.client.get(form_path).get_data(as_text=True)
+            self.assertNotIn('name="cost_center_traffic"', form)
+        [updated] = list_devices(self.database)
+        self.assertEqual(updated["cost_center_traffic"], "原流量成本")
+
+    def test_migrates_existing_devices_to_vehicle_mounted_category(self):
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE devices DROP COLUMN device_category")
+            connection.execute(
+                "INSERT INTO devices (serial_no, created_at, updated_at) VALUES ('LEGACY', '2024-01-01', '2024-01-01')"
+            )
+        initialize(self.database)
+        [device] = list_devices(self.database)
+        self.assertEqual((device["serial_no"], device["device_category"]), ("LEGACY", "车载设备"))
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE devices SET device_category = '非车载设备'")
+        initialize(self.database)
+        self.assertEqual(list_devices(self.database)[0]["device_category"], "非车载设备")
+
     def test_repair_order_lifecycle_workbook_and_signed_archive(self):
         self.login()
         self.post("/equipment/devices/new", serial_no="HP1", model="P80", device_type="工业平板", plate_no="民航沪1")
@@ -117,6 +254,12 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertIn('href="/equipment/repairs/new">新建维修工单</a>', listing)
         device_page = self.client.get(f"/equipment/devices/{device['id']}").get_data(as_text=True)
         self.assertIn(f'href="/equipment/repairs/new?device_id={device["id"]}">新建维修工单</a>', device_page)
+        repair_table = device_page.split('id="repairs"', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(
+            re.findall(r'<th scope="col">([^<]+)</th>', repair_table),
+            ["工单号", "报修日期", "故障描述", "维修记录", "修复状态", "签收日期"],
+        )
+        self.assertIn("<td>待接修</td><td>—</td>", repair_table)
         self.assertNotIn("http-equiv", listing)
         self.assertIn(f'<a href="{path}">{repair["order_no"]}</a>', listing)
         self.assertEqual(
@@ -246,6 +389,9 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertIn("已按签收时间改名为 repairs_voucher_20240912.jpg", signed_listing)
         self.assertIn("<td>已修复</td><td>2024-09-12</td>", signed_listing)
         self.assertNotIn("<td>2024-08-10</td>", signed_listing)
+        signed_device_page = self.client.get(f"/equipment/devices/{device['id']}").get_data(as_text=True)
+        self.assertIn("<td>已修复</td><td>2024-09-12</td>", signed_device_page)
+        self.assertNotIn("<td>2024-08-10</td>", signed_device_page)
         locked = self.client.get(path).get_data(as_text=True)
         self.assertIn("<dt>签收人</dt><dd>李四</dd>", locked)
         self.assertIn(archive_link, locked)
@@ -555,6 +701,55 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual([vehicle["plate_no"] for vehicle in list_vehicles(self.database)], ["A456"])
         self.assertEqual([device["plate_no"] for device in list_devices(self.database)], ["A123"])
 
+    def test_out_of_service_vehicles_are_hidden_from_picker_but_kept_on_saved_orders(self):
+        self.login()
+        vehicle_path = "/equipment/vehicles/new"
+        new_vehicle = self.client.get(vehicle_path).get_data(as_text=True)
+        self.assertIn('<option value="是" selected>是</option>', new_vehicle)
+        self.assertEqual(self.post(vehicle_path, plate_no="A123").status_code, 303)
+        self.assertEqual(self.post(vehicle_path, plate_no="A456", in_service="是").status_code, 303)
+        first, _ = list_vehicles(self.database)
+        edit_vehicle = f"/equipment/vehicles/{first['id']}/edit"
+        repair_path = "/equipment/repairs/new"
+        report = {"plate_no": "A123", "reported_on": "2024-08-02", "fault": "无法启动"}
+        self.assertEqual(self.post(repair_path, **report).status_code, 303)
+        [repair] = list_repairs(self.database)
+        detail = f"/equipment/repairs/{repair['id']}"
+
+        invalid = self.post(edit_vehicle, plate_no="A123", in_service="停用")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("是否在用只能选择", invalid.get_data(as_text=True))
+        self.assertEqual(self.post(edit_vehicle, plate_no="A123", in_service="否").status_code, 303)
+        listing = self.client.get("/equipment/vehicles").get_data(as_text=True)
+        self.assertIn('<th scope="col">是否在用</th>', listing)
+        self.assertRegex(listing, r'<th scope="row">A123</th>\s*(?:<td>—</td>){4}<td>否</td>')
+        self.assertIn('<option value="否" selected>否</option>', self.client.get(edit_vehicle).get_data(as_text=True))
+        for path in (repair_path, f"{detail}?edit=report"):
+            with self.subTest(path=path):
+                page = self.client.get(path).get_data(as_text=True)
+                self.assertNotIn('data-plate="A123"', page)
+                self.assertIn('data-plate="A456"', page)
+
+        self.assertIn("<dt>车牌号</dt><dd>A123</dd>", self.client.get(detail).get_data(as_text=True))
+        edit_repair = f"{detail}?edit=report"
+        self.assertIn('name="plate_no" maxlength="200" value="A123"', self.client.get(edit_repair).get_data(as_text=True))
+        self.assertEqual(self.post(edit_repair, **dict(report, fault="无法启动，待检")).status_code, 303)
+        self.assertEqual(list_repairs(self.database)[0]["plate_no"], "A123")
+        self.assertEqual(self.post(edit_vehicle, plate_no="A123", in_service="是").status_code, 303)
+        self.assertIn('data-plate="A123"', self.client.get(repair_path).get_data(as_text=True))
+
+    def test_migrates_existing_vehicles_to_in_service(self):
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE vehicles DROP COLUMN in_service")
+            connection.execute("INSERT INTO vehicles (plate_no, contact) VALUES ('A123', '原联系人')")
+        initialize(self.database)
+        [vehicle] = list_vehicles(self.database, in_service_only=True)
+        self.assertEqual((vehicle["plate_no"], vehicle["contact"], vehicle["in_service"]), ("A123", "原联系人", "是"))
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE vehicles SET in_service = '否'")
+        initialize(self.database)
+        self.assertEqual(list_vehicles(self.database)[0]["in_service"], "否")
+
     def test_imports_device_list_template(self):
         source = self.root / "devices.csv"
         source.write_text(
@@ -567,7 +762,7 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual((report["devices"], report["repairs"], report["inspections"]), (1, 1, 1))
         self.assertIn("SN-1 在文件中重复", report["skipped"][0])
         [device] = list_devices(self.database)
-        self.assertEqual((device["installed_on"], device["status"]), ("2023-08-01", "在用"))
+        self.assertEqual((device["installed_on"], device["status"], device["device_category"]), ("2023-08-01", "在用", "车载设备"))
         self.assertIn("补充说明", device["remark"])
         [repair] = list_repairs(self.database)
         self.assertEqual((repair["reported_on"], repair["status"]), ("2025-07-23", "已修复"))
@@ -595,7 +790,9 @@ class EquipmentAppTests(unittest.TestCase):
             ("A123", "牵引车", "作业部", "新联系人", "00123"),
         )
         self.login()
-        self.post(f"/equipment/vehicles/{vehicle['id']}/edit", plate_no="A123", phone="00987")
+        self.assertEqual(vehicle["in_service"], "是")
+        self.post(f"/equipment/vehicles/{vehicle['id']}/edit", plate_no="A123", phone="00987", in_service="否")
         repeat = import_device_list(self.database, source, None, seed_vehicles=True)
         self.assertEqual((repeat["devices"], repeat["vehicles"]), (0, 0))
-        self.assertEqual(list_vehicles(self.database)[0]["phone"], "00987")
+        [vehicle] = list_vehicles(self.database)
+        self.assertEqual((vehicle["phone"], vehicle["in_service"]), ("00987", "否"))

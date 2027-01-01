@@ -9,7 +9,14 @@
   <div class="form-grid">
     {% for field, label in fields.items() %}
     <label>{{ label }}{% if field == 'plate_no' %}（必填）{% endif %}
+      {% if field == 'in_service' %}
+      {% set selected = values.get(field, vehicle[field] if vehicle else yes_no[0]) %}
+      <select name="{{ field }}">
+        {% for option in yes_no %}<option value="{{ option }}"{% if option == selected %} selected{% endif %}>{{ option }}</option>{% endfor %}
+      </select>
+      {% else %}
       <input type="{{ 'tel' if field == 'phone' else 'text' }}" name="{{ field }}" value="{{ values.get(field) or '' }}" maxlength="200"{% if field == 'plate_no' %} required{% endif %}>
+      {% endif %}
     </label>
     {% endfor %}
   </div>
