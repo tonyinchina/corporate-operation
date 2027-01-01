@@ -66,10 +66,13 @@ CREATE TABLE IF NOT EXISTS vehicles (
   contact TEXT NOT NULL DEFAULT '',
   phone TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS repair_orders (
+"""
+REPAIR_ORDER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS {table} (
   id INTEGER PRIMARY KEY,
   order_no TEXT NOT NULL UNIQUE,
-  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+  plate_no TEXT NOT NULL DEFAULT '',
   customer TEXT NOT NULL DEFAULT '',
   reporter TEXT NOT NULL DEFAULT '',
   reporter_phone TEXT NOT NULL DEFAULT '',
@@ -80,15 +83,21 @@ CREATE TABLE IF NOT EXISTS repair_orders (
   action TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '待接修' CHECK (status IN ('待接修', '维修中', '已修复', '无法修复')),
   completed_on TEXT NOT NULL DEFAULT '',
+  factory_repair TEXT NOT NULL DEFAULT '否' CHECK (factory_repair IN ('', '是', '否')),
+  sent_on TEXT NOT NULL DEFAULT '',
+  repair_saved INTEGER NOT NULL DEFAULT 0,
   works_normally TEXT NOT NULL DEFAULT '' CHECK (works_normally IN ('', '是', '否')),
   has_issue TEXT NOT NULL DEFAULT '' CHECK (has_issue IN ('', '无', '有')),
   remaining_issue TEXT NOT NULL DEFAULT '',
   signer TEXT NOT NULL DEFAULT '',
   signed_on TEXT NOT NULL DEFAULT '',
+  signoff_saved INTEGER NOT NULL DEFAULT 0,
   archive_file TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+"""
+SCHEMA += REPAIR_ORDER_SCHEMA.format(table="repair_orders") + """
 CREATE TABLE IF NOT EXISTS inspection_plans (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL CHECK (name <> ''),
@@ -140,7 +149,43 @@ def initialize(database: Path) -> None:
     database.parent.mkdir(parents=True, exist_ok=True)
     with connect(database) as connection:
         connection.executescript(SCHEMA)
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"]: row for row in connection.execute("PRAGMA table_info(repair_orders)")}
+        if "plate_no" not in columns:
+            connection.execute("ALTER TABLE repair_orders ADD COLUMN plate_no TEXT NOT NULL DEFAULT ''")
+            connection.execute(
+                "UPDATE repair_orders SET plate_no = (SELECT plate_no FROM devices WHERE id = repair_orders.device_id)"
+            )
+        if "factory_repair" not in columns:
+            connection.execute("ALTER TABLE repair_orders ADD COLUMN factory_repair TEXT NOT NULL DEFAULT '否' CHECK (factory_repair IN ('', '是', '否'))")
+        if "sent_on" not in columns:
+            connection.execute("ALTER TABLE repair_orders ADD COLUMN sent_on TEXT NOT NULL DEFAULT ''")
+        if "repair_saved" not in columns:
+            connection.execute("ALTER TABLE repair_orders ADD COLUMN repair_saved INTEGER NOT NULL DEFAULT 0")
+            connection.execute(
+                """UPDATE repair_orders SET repair_saved = 1
+                   WHERE status <> '待接修' OR action <> '' OR completed_on <> '' OR archive_file <> ''
+                     OR works_normally <> '' OR has_issue <> '' OR remaining_issue <> '' OR signer <> '' OR signed_on <> ''"""
+            )
+        if "signoff_saved" not in columns:
+            connection.execute("ALTER TABLE repair_orders ADD COLUMN signoff_saved INTEGER NOT NULL DEFAULT 0")
+            connection.execute(
+                """UPDATE repair_orders SET signoff_saved = 1
+                   WHERE works_normally <> '' OR has_issue <> '' OR remaining_issue <> '' OR signer <> '' OR signed_on <> ''"""
+            )
+        if columns["device_id"]["notnull"]:
+            migrate_optional_repair_device(connection)
         migrate_legacy_tables(connection)
+
+
+def migrate_optional_repair_device(connection: sqlite3.Connection) -> None:
+    # SQLite cannot alter an existing column's NOT NULL constraint in place.
+    connection.execute(REPAIR_ORDER_SCHEMA.format(table="repair_orders_new"))
+    columns = ", ".join(row["name"] for row in connection.execute("PRAGMA table_info(repair_orders_new)"))
+    connection.execute(f"INSERT INTO repair_orders_new ({columns}) SELECT {columns} FROM repair_orders")
+    connection.execute("DROP TABLE repair_orders")
+    connection.execute("ALTER TABLE repair_orders_new RENAME TO repair_orders")
+    connection.execute("CREATE INDEX repair_orders_device ON repair_orders(device_id, reported_on)")
 
 
 def timestamp() -> str:
@@ -309,16 +354,20 @@ def delete_vehicle(database: Path, vehicle_id: int) -> bool:
 
 
 REPAIR_TEXT_FIELDS = {
-    "customer": ("客户名称", 100), "reporter": ("报修人", 50), "reporter_phone": ("联系电话", 50),
-    "fault": ("故障现象", 500), "action": ("维修记录", 500), "remaining_issue": ("遗留问题", 200),
+    "plate_no": ("车牌号", 200), "customer": ("客户名称", 100), "reporter": ("报修人", 50), "reporter_phone": ("联系电话", 50),
+    "fault": ("故障描述", 500), "action": ("维修记录", 500), "remaining_issue": ("遗留问题", 200),
     "signer": ("签收人", 50),
 }
 REPAIR_DATE_FIELDS = {
-    "reported_on": "报修时间", "accepted_on": "接修时间", "completed_on": "修复日期", "signed_on": "签收时间",
+    "reported_on": "报修日期", "accepted_on": "接修日期", "sent_on": "送修日期", "completed_on": "返回日期", "signed_on": "签收时间",
 }
+SIGNOFF_FIELDS = ("works_normally", "has_issue", "remaining_issue", "signer", "signed_on")
+FACTORY_DATE_FIELDS = ("sent_on", "completed_on")
+REPAIR_RESULT_FIELDS = ("status", "action", "factory_repair", *FACTORY_DATE_FIELDS)
+REPORT_FIELDS = ("plate_no", "customer", "reporter", "reporter_phone", "reported_on", "accepted_on", "warranty", "fault")
 REPAIR_COLUMNS = (
     "order_no", "device_id", *REPAIR_TEXT_FIELDS, *REPAIR_DATE_FIELDS, "warranty", "status",
-    "works_normally", "has_issue", "created_at", "updated_at",
+    "factory_repair", "works_normally", "has_issue", "created_at", "updated_at",
 )
 PLAN_TEXT_FIELDS = {"name": ("计划名称", 100), "inspector": ("巡检人", 50), "remark": ("备注", 500)}
 IMPORTED_PLAN_NAME = "{period} 例行巡检"
@@ -378,12 +427,18 @@ def next_order_no(connection: sqlite3.Connection, reported_on: str) -> str:
 
 
 def insert_repair(connection, device_id, reported_on, fault, *, status=REPAIR_STATUSES[0], **fields) -> int:
-    now = timestamp()
+    now = datetime.now().isoformat(timespec="microseconds")
+    if "plate_no" not in fields and device_id is not None:
+        device = connection.execute("SELECT plate_no FROM devices WHERE id = ?", (device_id,)).fetchone()
+        if device is None:
+            raise EquipmentError("设备不存在。")
+        fields["plate_no"] = device["plate_no"]
     values = {
         field: "" for field in REPAIR_COLUMNS
-    } | fields | {
+    } | {"factory_repair": "否"} | fields | {
         "order_no": next_order_no(connection, reported_on), "device_id": device_id, "reported_on": reported_on,
         "fault": fault, "status": status, "created_at": now, "updated_at": now,
+        "repair_saved": int(status != REPAIR_STATUSES[0] or any(fields.get(field) for field in (*REPAIR_RESULT_FIELDS, *SIGNOFF_FIELDS))),
     }
     try:
         cursor = connection.execute(
@@ -395,29 +450,79 @@ def insert_repair(connection, device_id, reported_on, fault, *, status=REPAIR_ST
     return cursor.lastrowid
 
 
-def clean_repair(form) -> dict[str, str]:
-    values = {field: clean_text(form, field, label, limit) for field, (label, limit) in REPAIR_TEXT_FIELDS.items()}
-    for field, label in REPAIR_DATE_FIELDS.items():
-        values[field] = normalize_date(form.get(field), label)
-    values["warranty"] = clean_choice(form, "warranty", YES_NO, "是否保修期内")
-    values["works_normally"] = clean_choice(form, "works_normally", YES_NO, "设备是否正常使用")
-    values["has_issue"] = clean_choice(form, "has_issue", ISSUE_OPTIONS, "是否有遗留问题")
-    values["status"] = (form.get("status") or "").strip() or REPAIR_STATUSES[0]
-    if values["status"] not in REPAIR_STATUSES:
-        raise EquipmentError(f"修复状态无效：{values['status']}")
+def clean_repair(form, fields) -> dict[str, str]:
+    choices = {
+        "warranty": (YES_NO, "是否保修期内"), "factory_repair": (YES_NO, "是否返厂"),
+        "status": (REPAIR_STATUSES, "修复状态"), "works_normally": (YES_NO, "设备是否正常使用"),
+        "has_issue": (ISSUE_OPTIONS, "是否有遗留问题"),
+    }
+    values = {}
+    for field in fields:
+        if field in REPAIR_TEXT_FIELDS:
+            values[field] = clean_text(form, field, *REPAIR_TEXT_FIELDS[field])
+        elif field in REPAIR_DATE_FIELDS:
+            values[field] = normalize_date(form.get(field), REPAIR_DATE_FIELDS[field])
+        else:
+            values[field] = clean_choice(form, field, *choices[field])
+    return values
+
+
+def check_repair_dates(values, reported_on, *fields) -> None:
+    for field in fields:
+        if values.get(field) and values[field] < reported_on:
+            raise EquipmentError(f"{REPAIR_DATE_FIELDS[field]}不能早于报修日期。")
+
+
+def clean_repair_report(form, fallback_plate) -> dict[str, str]:
+    values = clean_repair(form, REPORT_FIELDS)
+    values["plate_no"] = values["plate_no"].upper() or fallback_plate
     if not values["reported_on"]:
-        raise EquipmentError("请填写报修时间。")
+        raise EquipmentError("请填写报修日期。")
     if not values["fault"]:
-        raise EquipmentError("请填写故障现象。")
-    for field in ("accepted_on", "completed_on", "signed_on"):
-        if values[field] and values[field] < values["reported_on"]:
-            raise EquipmentError(f"{REPAIR_DATE_FIELDS[field]}不能早于报修时间。")
+        raise EquipmentError("请填写故障描述。")
+    check_repair_dates(values, values["reported_on"], "accepted_on")
+    return values
+
+
+def clean_repair_update(form, order, section=None) -> dict[str, str]:
+    if section == "report":
+        if any(field in form for field in (*REPAIR_RESULT_FIELDS, *SIGNOFF_FIELDS, "device_id")):
+            raise EquipmentError("只能修改当前栏目的字段。")
+        values = clean_repair_report(form, order["plate_no"])
+        check_repair_dates(dict(order), values["reported_on"], "sent_on", "completed_on", "signed_on")
+        return values
+    if order["signoff_saved"] and section is None:
+        raise EquipmentError("签收记录已保存，工单仅供查看。")
+    if section == "signoff" and not order["repair_saved"]:
+        raise EquipmentError("请先保存维修记录，再填写签收记录。")
+    if section and any(field in form for field in (*REPORT_FIELDS, "device_id")):
+        raise EquipmentError("只能修改当前栏目的字段。")
+    if section == "signoff" or (section is None and order["repair_saved"]):
+        if any(field in form for field in REPAIR_RESULT_FIELDS):
+            raise EquipmentError("维修记录已保存，不能修改。")
+        values = clean_repair(form, SIGNOFF_FIELDS)
+        check_repair_dates(values, order["reported_on"], "signed_on")
+        if values["has_issue"] == "有" and not values["remaining_issue"]:
+            raise EquipmentError("请填写遗留问题。")
+        return values
+    if any(field in form for field in SIGNOFF_FIELDS):
+        raise EquipmentError("请先保存维修记录，再填写签收记录。")
+    values = clean_repair(form, (field for field in REPAIR_RESULT_FIELDS if field not in FACTORY_DATE_FIELDS))
+    if not values["status"]:
+        raise EquipmentError("请选择修复状态。")
+    values["factory_repair"] = values["factory_repair"] or "否"
+    if values["factory_repair"] != "是":
+        if order["factory_repair"] == "是":
+            values.update(dict.fromkeys(FACTORY_DATE_FIELDS, ""))
+        return values
+    values.update(clean_repair(form, FACTORY_DATE_FIELDS))
+    check_repair_dates(values, order["reported_on"], *FACTORY_DATE_FIELDS)
+    if values["sent_on"] and values["completed_on"] and values["completed_on"] < values["sent_on"]:
+        raise EquipmentError("返回日期不能早于送修日期。")
     if values["status"] in OPEN_REPAIR_STATUSES and values["completed_on"]:
-        raise EquipmentError("已填写修复日期，请将修复状态改为“已修复”或“无法修复”。")
+        raise EquipmentError("已填写返回日期，请将修复状态改为“已修复”或“无法修复”。")
     if values["status"] not in OPEN_REPAIR_STATUSES and not values["completed_on"]:
-        raise EquipmentError("请填写修复日期。")
-    if values["has_issue"] == "有" and not values["remaining_issue"]:
-        raise EquipmentError("请填写遗留问题。")
+        raise EquipmentError("请填写返回日期。")
     return values
 
 
@@ -437,36 +542,57 @@ def sync_device_status(connection: sqlite3.Connection, device_id: int) -> None:
         connection.execute("UPDATE devices SET status = ?, updated_at = ? WHERE id = ?", (target, timestamp(), device_id))
 
 
-def save_repair(database: Path, form, order_id: int | None = None) -> int:
-    values = clean_repair(form)
+def save_repair(database: Path, form, order_id: int | None = None, *, section: str | None = None) -> int:
     with connect(database) as connection:
         if order_id is None:
-            [device_id] = parse_ids([form.get("device_id")]) if form.get("device_id") else [0]
-            if connection.execute("SELECT 1 FROM devices WHERE id = ?", (device_id,)).fetchone() is None:
-                raise EquipmentError("请选择要报修的设备。")
-            reported_on, fault, status = values.pop("reported_on"), values.pop("fault"), values.pop("status")
-            order_id = insert_repair(connection, device_id, reported_on, fault, status=status, **values)
+            device_id, fallback_plate = None, ""
+            if selection := (form.get("device_id") or "").strip():
+                [device_id] = parse_ids([selection])
+                device = connection.execute("SELECT plate_no FROM devices WHERE id = ?", (device_id,)).fetchone()
+                if device is None:
+                    raise EquipmentError("请选择有效的报修设备。")
+                fallback_plate = device["plate_no"]
+            values = clean_repair_report(form, fallback_plate)
+            reported_on, fault = values.pop("reported_on"), values.pop("fault")
+            order_id = insert_repair(connection, device_id, reported_on, fault, **values)
         else:
-            order = connection.execute("SELECT device_id FROM repair_orders WHERE id = ?", (order_id,)).fetchone()
+            connection.execute("BEGIN IMMEDIATE")
+            order = connection.execute("SELECT * FROM repair_orders WHERE id = ?", (order_id,)).fetchone()
             if order is None:
                 raise EquipmentError("维修工单不存在。")
             device_id = order["device_id"]
+            values = clean_repair_update(form, order, section)
+            previous = dict(order, factory_repair=order["factory_repair"] or "否")
+            repair_saved = order["repair_saved"] or any(
+                field in values and values[field] != previous[field] for field in REPAIR_RESULT_FIELDS
+            )
+            signoff_saved = order["signoff_saved"] or any(field in values and values[field] != order[field] for field in SIGNOFF_FIELDS)
             assignments = ", ".join(f"{field} = ?" for field in values)
             connection.execute(
-                f"UPDATE repair_orders SET {assignments}, updated_at = ? WHERE id = ?",
-                [*values.values(), timestamp(), order_id],
+                f"UPDATE repair_orders SET {assignments}, repair_saved = ?, signoff_saved = ?, updated_at = ? WHERE id = ?",
+                [*values.values(), int(repair_saved), int(signoff_saved), timestamp(), order_id],
             )
-        sync_device_status(connection, device_id)
+        if device_id is not None:
+            sync_device_status(connection, device_id)
         return order_id
 
 
-REPAIR_SELECT = """SELECT r.*, d.serial_no, d.model, d.device_type, d.plate_no, d.department, d.installed_on,
-    d.contact, d.phone FROM repair_orders r JOIN devices d ON d.id = r.device_id"""
+REPAIR_SELECT = """SELECT r.*, d.serial_no, d.model, d.device_type, d.department, d.installed_on,
+    d.contact, d.phone FROM repair_orders r LEFT JOIN devices d ON d.id = r.device_id"""
 
 
 def find_repair(database: Path, order_id: int) -> sqlite3.Row | None:
     with connect(database) as connection:
         return connection.execute(f"{REPAIR_SELECT} WHERE r.id = ?", (order_id,)).fetchone()
+
+
+def delete_repair(connection: sqlite3.Connection, order_id: int, created_at: str) -> sqlite3.Row | None:
+    order = connection.execute(
+        "SELECT order_no, archive_file FROM repair_orders WHERE id = ? AND created_at = ?", (order_id, created_at),
+    ).fetchone()
+    if order is not None:
+        connection.execute("DELETE FROM repair_orders WHERE id = ?", (order_id,))
+    return order
 
 
 def list_repairs(database: Path, *, device_id: int | None = None, status: str = "", q: str = "") -> list[sqlite3.Row]:
@@ -478,7 +604,7 @@ def list_repairs(database: Path, *, device_id: int | None = None, status: str = 
         clauses.append("r.status = ?")
         params.append(status)
     if q:
-        fields = ("r.order_no", "d.serial_no", "d.plate_no", "r.reporter", "r.fault")
+        fields = ("r.order_no", "d.serial_no", "r.plate_no", "r.reporter", "r.fault")
         clauses.append("(" + " OR ".join(f"{field} LIKE ?" for field in fields) + ")")
         params += [f"%{q}%"] * len(fields)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -486,17 +612,13 @@ def list_repairs(database: Path, *, device_id: int | None = None, status: str = 
         return connection.execute(f"{REPAIR_SELECT} {where} ORDER BY r.reported_on DESC, r.id DESC", params).fetchall()
 
 
-def set_repair_archive(database: Path, order_id: int, relative_path: str) -> str:
-    """登记签字回传件，返回被替换的旧文件路径。"""
-    with connect(database) as connection:
-        order = connection.execute("SELECT archive_file FROM repair_orders WHERE id = ?", (order_id,)).fetchone()
-        if order is None:
-            raise EquipmentError("维修工单不存在。")
-        connection.execute(
-            "UPDATE repair_orders SET archive_file = ?, updated_at = ? WHERE id = ?",
-            (relative_path, timestamp(), order_id),
-        )
-        return order["archive_file"]
+def set_repair_archive(connection: sqlite3.Connection, order_id: int, relative_path: str) -> None:
+    cursor = connection.execute(
+        "UPDATE repair_orders SET archive_file = ?, updated_at = ? WHERE id = ?",
+        (relative_path, timestamp(), order_id),
+    )
+    if not cursor.rowcount:
+        raise EquipmentError("维修工单不存在。")
 
 
 # ---------- 巡检计划 ----------

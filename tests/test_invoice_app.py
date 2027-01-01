@@ -256,7 +256,7 @@ class InvoiceAppTests(unittest.TestCase):
                 number = str(start)
                 uid = self.uid(number)
                 matched = self.client.get("/invoices", query_string=filters).get_data(as_text=True)
-                self.assertEqual(re.findall(r'<tr id="invoice-([^"]+)">', matched), [uid])
+                self.assertEqual(re.findall(r'<tr\b[^>]*\sid="invoice-([^"]+)"', matched), [uid])
                 for value in (category, kind, party):
                     self.assertIn(f'<option value="{value}" selected>', matched)
                 self.assertIn('<input type="month" name="issued_month" value="2026-04"', matched)
@@ -349,9 +349,15 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertRegex(toolbar[2], r'value="booked">标记为已入账</button>\s*<button[^>]+value="pending">标记为待入账</button>')
         self.assertIn("导出 Excel", toolbar[2])
         self.assertEqual(html.count("标记为已入账"), 1)
+        self.assertNotIn('<th scope="col">选择</th>', html)
         self.assertEqual(
-            re.findall(r'type="checkbox" name="invoice_uid" value="([^"]+)" form="invoice-booking-form"', html),
-            [uids[number] for number in (4, 3, 2, 1)],
+            re.findall(
+                r'<th scope="row">\s*<div class="invoice-identity">\s*<label class="invoice-select">\s*'
+                r'<input type="checkbox" name="invoice_uid" value="([^"]+)" form="invoice-booking-form"[^>]*>\s*</label>\s*'
+                r'<a class="invoice-number" [^>]*>(\d+)</a>',
+                html,
+            ),
+            [(uids[number], f"{number:020d}") for number in (4, 3, 2, 1)],
         )
 
         response = self.client.post(url, data={"csrf": csrf, "status": "booked", "invoice_uid": [uids[4], uids[2]]})
@@ -522,7 +528,20 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertIn('<th scope="col">购买方</th>', page)
         self.assertRegex(page, r'测试购买方<small [^>]*>913101147442153036</small>')
         self.assertRegex(page, r'测试销售方<small [^>]*>123</small>')
-        self.assertRegex(page, r'<details>\s*<summary>明细</summary>')
+        summary = f'<summary aria-label="发票 {self.number} 明细">明细</summary>'
+        preview = re.search(
+            r'</tr>\s*<tr class="record-details-row">\s*<td colspan="10">\s*<details class="record-details">(.*?)</details>',
+            page, re.S,
+        )
+        self.assertIsNotNone(preview)
+        self.assertIn(summary, preview[1])
+        lines = re.findall(r'<dl class="record-detail-line">(.*?)</dl>', preview[1], re.S)
+        self.assertEqual(len(lines), 2)
+        for rate, tax in (("3", "0.30"), ("6", "0.60")):
+            [line] = [line for line in lines if f'<dt>税率</dt><dd class="numeric">{rate}%</dd>' in line]
+            self.assertIn("<dt>项目</dt><dd>测试项目</dd>", line)
+            self.assertIn('<dt>金额</dt><dd class="numeric">¥10.00</dd>', line)
+            self.assertIn(f'<dt>税额</dt><dd class="numeric">¥{tax}</dd>', line)
         self.assertNotIn('form="invoice-edit-form"', page)
         edit_page = self.client.get(f"/invoices{filters}&edit={uid}").get_data(as_text=True)
         for field in ("category", "invoice_type", "kind"):

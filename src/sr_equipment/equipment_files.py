@@ -40,25 +40,33 @@ def write_json(path: Path, data: dict) -> None:
     Path(stream.name).replace(path)
 
 
-def load_photo_labels(cache: Path, new_label: str | None = None) -> list[str]:
-    """读取图片标签选项；文件不存在时按默认标签创建，new_label 会追加保存。"""
+def load_selection(cache: Path, key: str, defaults: tuple[str, ...], new_value: str | None = None) -> list[str]:
+    """读取 cache 中 key 对应的下拉选项；缺少时按默认值创建，new_value 会追加保存。"""
     with SELECTION_LOCK:
         try:
             stored = json.loads(cache.read_text(encoding="utf-8"))
         except FileNotFoundError:
             stored = None
-            labels = list(DEFAULT_PHOTO_LABELS)
-        else:
-            labels = stored.get("photo_label") if isinstance(stored, dict) else None
-            if not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() for label in labels):
-                raise EquipmentError("图片标签缓存必须包含由非空字符串组成的 photo_label 数组。")
-            labels = list(dict.fromkeys(label.strip() for label in labels))
-        if new_label is not None and new_label not in labels:
-            labels.append(new_label)
-        data = dict(stored or {}, photo_label=labels)
+        if stored is not None and not isinstance(stored, dict):
+            raise EquipmentError(f"{cache.name} 必须是 JSON 对象。")
+        options = (stored or {}).get(key, list(defaults))
+        if not isinstance(options, list) or any(not isinstance(option, str) or not option.strip() for option in options):
+            raise EquipmentError(f"{cache.name} 中的 {key} 必须是由非空字符串组成的数组。")
+        options = list(dict.fromkeys(option.strip() for option in options))
+        if new_value is not None and new_value not in options:
+            options.append(new_value)
+        data = dict(stored or {}, **{key: options})
         if data != stored:
             write_json(cache, data)
-        return labels
+        return options
+
+
+def load_photo_labels(cache: Path, new_label: str | None = None) -> list[str]:
+    return load_selection(cache, "photo_label", DEFAULT_PHOTO_LABELS, new_label)
+
+
+def load_customers(cache: Path, new_customer: str | None = None) -> list[str]:
+    return load_selection(cache, "customer", (), new_customer)
 
 
 def clean_label(text: str) -> str:

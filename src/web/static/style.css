@@ -53,6 +53,17 @@ input:not([type="hidden"]), select {
 .card { background: var(--canvas); border: 1px solid var(--hairline); border-radius: 18px; padding: 24px; }
 .notice { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--blue); background: var(--canvas); padding: 12px 17px; margin-bottom: 24px; }
 
+.record-row > * { border-bottom: 0; }
+.record-details-row > td { padding-top: 0; }
+/* Keep the disclosure's intrinsic width out of the table's column sizing. */
+.record-details { contain: inline-size; }
+.record-details summary { width: fit-content; color: var(--blue); cursor: pointer; }
+.record-details-panel { overflow-x: auto; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--pearl); }
+.record-detail-line { display: flex; gap: 16px; }
+.record-detail-line + .record-detail-line { margin-top: 8px; }
+.record-detail-line > div { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.record-detail-line dt { color: var(--muted); font-size: 12px; }
+
 .login-layout { display: grid; place-items: center; padding: 48px 24px; }
 .login-card { width: min(100%, 440px); padding: 32px; }
 .login-logo { display: block; max-width: 100%; height: auto; margin-bottom: 24px; }

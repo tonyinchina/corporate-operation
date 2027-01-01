@@ -9,12 +9,15 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 from zipfile import ZipFile
 
 from PIL import Image
 
 from app import create_app
 from src.sr_equipment.equipment_db import (
+    REPAIR_ORDER_SCHEMA,
+    EquipmentError,
     find_plan, initialize, list_devices, list_inspections, list_plan_items, list_plans, list_repairs, list_vehicles,
 )
 from src.sr_equipment.import_templates import import_device_list
@@ -74,35 +77,133 @@ class EquipmentAppTests(unittest.TestCase):
     def test_repair_order_lifecycle_workbook_and_signed_archive(self):
         self.login()
         self.post("/equipment/devices/new", serial_no="HP1", model="P80", device_type="工业平板", plate_no="民航沪1")
+        self.post("/equipment/vehicles/new", plate_no="民航沪2", department="短驳组")
         [device] = list_devices(self.database)
         form = self.client.get(f"/equipment/repairs/new?device_id={device['id']}").get_data(as_text=True)
         self.assertIn(f'value="{device["id"]}" selected', form)
+        self.assertIn('故障描述<textarea name="fault"', form)
+        self.assertIn('报修日期<input type="date" name="reported_on"', form)
+        self.assertIn('接修日期<input type="date" name="accepted_on"', form)
+        self.assertIn('id="repair-plate" name="plate_no"', form)
+        self.assertIn('data-plate="民航沪2"><span>民航沪2</span><span class="muted">短驳组</span>', form)
+        self.assertNotIn("创建后自动导出", form)
+        edit_actions = r'<button type="submit" class="primary">保存</button>\s*<button type="reset" class="secondary">重置</button>\s*<a class="secondary" href="/equipment/repairs">取消</a>'
+        self.assertRegex(form, edit_actions)
+        self.assertNotIn("创建工单时设备状态会改为", form)
         order = {
-            "device_id": device["id"], "customer": "PACTL 短驳组", "reporter": "王五", "reporter_phone": "00123",
-            "reported_on": "2024.8.1", "warranty": "否", "fault": "摄像头打开黑屏，无法正常工作",
+            "device_id": device["id"], "customer": "", "new_customer": "PACTL 短驳组", "reporter": "王五", "reporter_phone": "00123",
+            "reported_on": "2024.8.1", "accepted_on": "2024-08-01", "warranty": "否",
+            "plate_no": "手填沪A3", "fault": "摄像头打开黑屏，无法正常工作",
         }
-        self.assertEqual(self.post("/equipment/repairs/new", **dict(order, fault="")).status_code, 400)
+        invalid = self.post("/equipment/repairs/new", **dict(order, fault=""))
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("请填写故障描述", invalid.get_data(as_text=True))
+        for field in ("status", "completed_on", "action"):
+            self.assertNotIn(f'name="{field}"', form)
+            self.assertNotIn(f'name="{field}"', invalid.get_data(as_text=True))
         created = self.post("/equipment/repairs/new", **order)
         self.assertEqual(created.status_code, 303)
         [repair] = list_repairs(self.database)
         self.assertEqual((repair["order_no"], repair["status"]), ("WX20240801-01", "待接修"))
         self.assertEqual(list_devices(self.database)[0]["status"], "维修中")
+        self.assertEqual(repair["customer"], "PACTL 短驳组")
+        self.assertEqual(repair["plate_no"], "手填沪A3")
+        selection = json.loads((self.root / "cache" / "equipment_selection.json").read_text(encoding="utf-8"))
+        self.assertEqual(selection["customer"], ["PACTL 短驳组"])
 
         path = f"/equipment/repairs/{repair['id']}"
-        closed = dict(order, status="已修复", action="返厂更换摄像头", accepted_on="2024-08-01")
-        self.assertIn("请填写修复日期", self.post(path, **closed).get_data(as_text=True))
-        self.assertEqual(self.post(path, **closed, completed_on="2024-08-10", works_normally="是", has_issue="无").status_code, 303)
+        self.assertEqual(created.location, "/equipment/repairs")
+        listing = self.client.get(created.location).get_data(as_text=True)
+        self.assertIn('href="/equipment/repairs/new">新建维修工单</a>', listing)
+        device_page = self.client.get(f"/equipment/devices/{device['id']}").get_data(as_text=True)
+        self.assertIn(f'href="/equipment/repairs/new?device_id={device["id"]}">新建维修工单</a>', device_page)
+        self.assertNotIn("http-equiv", listing)
+        self.assertIn(f'<a href="{path}">{repair["order_no"]}</a>', listing)
+        self.assertEqual(
+            re.findall(r'<th scope="col">([^<]+)</th>', listing),
+            ["工单号", "报修日期", "客户名称", "修复状态", "签收日期", "签字件", "操作"],
+        )
+        preview = re.search(
+            r'<tr class="record-details-row">\s*<td colspan="7">\s*<details class="record-details">(.*?)</details>',
+            listing, re.S,
+        )
+        self.assertIsNotNone(preview)
+        for label, value in (
+            ("设备序列号", "HP1"), ("车牌号", "手填沪A3"), ("报修人", "王五"),
+            ("联系电话", order["reporter_phone"]), ("故障描述", order["fault"]),
+        ):
+            self.assertRegex(preview[1], rf'<dt>{label}</dt><dd>(?:<a [^>]+>)?{re.escape(value)}')
+        detail = self.client.get(path).get_data(as_text=True)
+        self.assertIn("<dt>报修日期</dt><dd>2024-08-01</dd>", detail)
+        self.assertIn("<dt>接修日期</dt><dd>2024-08-01</dd>", detail)
+        self.assertRegex(detail, edit_actions)
+        for extension, label in (("xlsx", "Excel"), ("pdf", "PDF")):
+            self.assertRegex(detail, rf'<section id="repair">(?:(?!</section>)[\s\S])*href="{path}/form\.{extension}">导出 {label}')
+        self.assertNotIn("按已保存的工单信息生成", detail)
+        self.assertIn("script-src 'self';", self.client.get(path).headers["Content-Security-Policy"])
+        self.assertIn('<h2>维修记录</h2>', detail)
+        for field in ("status", "completed_on", "action"):
+            self.assertIn(f'name="{field}"', detail)
+        self.assertIn("<dd>PACTL 短驳组</dd>", detail)
+        for field in ("device_id", "plate_no", "customer", "reporter", "reporter_phone", "reported_on", "accepted_on", "warranty", "fault"):
+            self.assertNotIn(f'name="{field}"', detail)
+        self.assertIn('<option selected>否</option>', detail)
+        for field in ("sent_on", "completed_on"):
+            self.assertRegex(detail, rf'<label data-factory-date hidden>[^<]+<input type="date" name="{field}" value="" disabled>')
+        self.assertNotIn('id="signoff"', detail)
+        self.assertNotIn("导入签字工单", detail)
+        self.assertEqual(self.post(f"{path}/archive").status_code, 400)
+        self.post(path, status="待接修", factory_repair="否")
+        self.assertNotIn('id="signoff"', self.client.get(path).get_data(as_text=True))
+        closed = dict(status="已修复", action="返厂更换摄像头", factory_repair="是", sent_on="2024-08-03")
+        self.assertIn("请填写返回日期", self.post(path, **closed).get_data(as_text=True))
+        self.assertIn("返回日期不能早于送修日期", self.post(path, **closed, completed_on="2024-08-02").get_data(as_text=True))
+        self.assertEqual(self.post(path, **closed, completed_on="2024-08-10", signer="提前签收").status_code, 400)
+        first_save = self.post(path, **closed, completed_on="2024-08-10", plate_no="修改车牌", fault="修改故障", reported_on="2030-01-01")
+        self.assertEqual((first_save.status_code, first_save.location), (303, "/equipment/repairs"))
+        [updated] = list_repairs(self.database, status="已修复", q="手填沪A3")
+        self.assertEqual((updated["plate_no"], updated["fault"], updated["reported_on"]), ("手填沪A3", order["fault"], "2024-08-01"))
         self.assertEqual(list_repairs(self.database, status="已修复")[0]["action"], "返厂更换摄像头")
         self.assertEqual(list_devices(self.database)[0]["status"], "在用")
+        self.assertIn(f'href="{path}"', self.client.get(first_save.location).get_data(as_text=True))
+        updated_page = self.client.get(path).get_data(as_text=True)
+        self.assertRegex(updated_page, edit_actions)
+        self.assertIn('id="signoff">签收记录', updated_page)
+        for field in ("status", "factory_repair", "sent_on", "completed_on", "action"):
+            self.assertNotIn(f'name="{field}"', updated_page)
+        for label, value in (("修复状态", "已修复"), ("是否返厂", "是"), ("送修日期", "2024-08-03"),
+                             ("返回日期", "2024-08-10"), ("维修说明", "返厂更换摄像头")):
+            self.assertIn(f"<dt>{label}</dt><dd>{value}</dd>", updated_page)
+        self.assertIn("导入签字工单并识别", updated_page)
+        rejected = self.post(path, status="维修中", action="修改记录", signer="不应保存")
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("维修记录已保存，不能修改", rejected.get_data(as_text=True))
+        [unchanged] = list_repairs(self.database)
+        self.assertEqual((unchanged["status"], unchanged["action"], unchanged["signer"]), ("已修复", "返厂更换摄像头", ""))
+        self.assertEqual(self.post(path).status_code, 303)
+        self.assertIn("导入签字工单并识别", self.client.get(path).get_data(as_text=True))
 
         workbook = self.client.get(f"{path}/form.xlsx")
         self.assertEqual(workbook.status_code, 200)
+        self.assertIn(quote("硬件维修服务单_20240801.xlsx"), workbook.headers["Content-Disposition"])
         with ZipFile(BytesIO(workbook.data)) as archive:
+            self.assertIn(b'formatCode="yyyy/mm/dd"', archive.read("xl/styles.xml"))
+            self.assertIn(b'<col min="3" max="3" width="11"', archive.read("xl/worksheets/sheet1.xml"))
             sheet = archive.read("xl/worksheets/sheet1.xml").decode()
             checked = [archive.read(f"xl/ctrlProps/ctrlProp{index}.xml").count(b'checked="Checked"') for index in range(1, 7)]
-        for text in ("PACTL 短驳组", "王五 / 00123", "摄像头打开黑屏", "返厂更换摄像头", "WX20240801-01"):
+        for text in ("PACTL 短驳组", "王五 / 00123", "摄像头打开黑屏", "返厂更换摄像头", "WX20240801-01", "手填沪A3", "是否返厂："):
             self.assertIn(text, sheet)
-        self.assertEqual(checked, [1, 0, 1, 0, 0, 1])
+        self.assertNotIn("送修日期", sheet)
+        self.assertNotIn("返回日期", sheet)
+        self.assertNotRegex(sheet, r'<c r="(?:C23|H23)"[^>]*><v>')
+        self.assertEqual(checked, [0, 0, 0, 0, 0, 1])
+        with patch("src.sr_equipment.views.xlsx_to_pdf", return_value=b"%PDF-1.4 form") as convert:
+            exported = self.client.get(f"{path}/form.pdf")
+        self.assertEqual((exported.mimetype, exported.data), ("application/pdf", b"%PDF-1.4 form"))
+        self.assertIn(quote("硬件维修服务单_20240801.pdf"), exported.headers["Content-Disposition"])
+        self.assertTrue(convert.call_args.args[0].startswith(b"PK"))
+        with patch("src.sr_equipment.views.xlsx_to_pdf", side_effect=EquipmentError("Excel 转换 PDF 失败")):
+            self.assertIn("Excel 转换 PDF 失败", self.client.get(f"{path}/form.pdf", follow_redirects=True).get_data(as_text=True))
 
         archive_root = self.root / "data" / "equipment" / "repairs"
         recognized = VoucherResult(
@@ -115,11 +216,17 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual(uploaded.location, f"{path}#signoff")
         self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240911.pdf"])
         review = self.client.get(path).get_data(as_text=True)
-        self.assertIn("已从签字工单识别：设备是否正常使用、是否有遗留问题、遗留问题、签收时间", review)
+        archive_link = f'href="{path}/archive" target="_blank" rel="noopener"'
+        self.assertIn(archive_link, review)
+        with self.client.get(f"{path}/archive") as scan:
+            self.assertEqual((scan.status_code, scan.mimetype), (200, "application/pdf"))
+            self.assertEqual(scan.headers["Content-Disposition"], "inline; filename=repairs_voucher_20240911.pdf")
+            self.assertEqual(scan.data, b"%PDF-1.4 signed")
+        self.assertIn("已从签字工单识别：设备是否正常使用、是否有遗留问题、遗留问题、签收日期", review)
         self.assertIn('value="偶发重启"', review)
         self.assertIn('value="2024-09-11"', review)
         self.assertIn("与本工单设备 HP1 不一致", review)
-        self.assertEqual(list_repairs(self.database)[0]["works_normally"], "是")
+        self.assertEqual(list_repairs(self.database)[0]["works_normally"], "")
         self.assertNotIn("偶发重启", self.client.get(path).get_data(as_text=True))
 
         with patch("src.sr_equipment.views.recognize_voucher", return_value=VoucherResult({}, "", "", ["未识别到签收记录，请人工填写。"])):
@@ -130,14 +237,120 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual([file.name for file in archive_root.iterdir()], [f"repairs_voucher_{today}.jpg"])
         with self.client.get(f"{path}/archive") as scan:
             self.assertEqual(scan.mimetype, "image/jpeg")
+            self.assertEqual(scan.headers["Content-Disposition"], f"inline; filename=repairs_voucher_{today}.jpg")
 
-        reviewed = dict(closed, completed_on="2024-08-10", works_normally="是", has_issue="无", signer="李四")
+        reviewed = dict(works_normally="是", has_issue="无", signer="李四")
         saved = self.post(path, **reviewed, signed_on="2024-09-12")
-        self.assertIn("已按签收时间改名为 repairs_voucher_20240912.jpg", self.client.get(saved.location).get_data(as_text=True))
+        self.assertEqual((saved.status_code, saved.location), (303, "/equipment/repairs"))
+        signed_listing = self.client.get(saved.location).get_data(as_text=True)
+        self.assertIn("已按签收时间改名为 repairs_voucher_20240912.jpg", signed_listing)
+        self.assertIn("<td>已修复</td><td>2024-09-12</td>", signed_listing)
+        self.assertNotIn("<td>2024-08-10</td>", signed_listing)
+        locked = self.client.get(path).get_data(as_text=True)
+        self.assertIn("<dt>签收人</dt><dd>李四</dd>", locked)
+        self.assertIn(archive_link, locked)
+        self.assertIn('<a href="/equipment/repairs">返回工单列表</a>', locked)
+        for control in ('name="signer"', 'name="signed_on"', 'id="voucher-upload"', 'id="voucher-recognize"', ">保存<", ">重置<", ">取消<"):
+            self.assertNotIn(control, locked)
+        self.assertEqual(self.post(path, signer="王六").status_code, 400)
+        self.assertEqual(self.post(f"{path}/archive").status_code, 400)
+        self.assertEqual(self.post(f"{path}/archive/recognize").status_code, 400)
+        with self.client.get(f"{path}/archive") as scan:
+            self.assertEqual(scan.status_code, 200)
+        [signed] = list_repairs(self.database)
+        self.assertEqual((signed["signer"], signed["archive_file"]), ("李四", "repairs/repairs_voucher_20240912.jpg"))
         self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240912.jpg"])
-        self.assertEqual(list_repairs(self.database)[0]["archive_file"], "repairs/repairs_voucher_20240912.jpg")
-        self.post(path, **dict(reviewed, signer="王六"), signed_on="2024-09-12")
-        self.assertEqual([file.name for file in archive_root.iterdir()], ["repairs_voucher_20240912.jpg"])
+
+        changed = self.post(f"{path}?edit=repair", status="已修复", factory_repair="否", sent_on="2024-08-03", completed_on="2024-08-10")
+        self.assertEqual(changed.status_code, 303)
+        detail = self.client.get(path).get_data(as_text=True)
+        self.assertIn("<dt>是否返厂</dt><dd>否</dd>", detail)
+        self.assertNotIn("<dt>送修日期</dt>", detail)
+        self.assertNotIn("<dt>返回日期</dt>", detail)
+        [updated] = list_repairs(self.database)
+        self.assertEqual((updated["factory_repair"], updated["sent_on"], updated["completed_on"]), ("否", "", ""))
+
+    def test_delete_repair_and_its_archive(self):
+        self.login()
+        self.post("/equipment/repairs/new", reported_on="2024-08-01", fault="黑屏")
+        [order] = list_repairs(self.database)
+        path = f"/equipment/repairs/{order['id']}"
+        self.post(path, status="已修复")
+        recognized = VoucherResult(values={"signed_on": "2024-08-02"}, order_no="", serial_no="", notes=[])
+        with patch("src.sr_equipment.views.recognize_voucher", return_value=recognized):
+            self.post(f"{path}/archive", archive=(BytesIO(b"%PDF-1.4 signed"), "scan.pdf"))
+        [archived] = list_repairs(self.database)
+        archive = self.root / "data" / "equipment" / archived["archive_file"]
+        self.assertTrue(archive.is_file())
+        other_file = archive.with_name("repairs_voucher_20240802_2.pdf")
+        other_file.write_bytes(b"%PDF-1.4 other")
+
+        delete_url = f"{path}/delete"
+        listing = self.client.get("/equipment/repairs")
+        self.assertIn(f'action="{delete_url}"', listing.get_data(as_text=True))
+        self.assertIn("script-src 'self';", listing.headers["Content-Security-Policy"])
+        self.assertEqual(self.client.get(delete_url).status_code, 405)
+        self.assertEqual(self.client.post(delete_url, data={"created_at": order["created_at"]}).status_code, 400)
+
+        with patch.object(Path, "unlink", side_effect=PermissionError), self.assertLogs("app", level="ERROR"):
+            failed = self.post(delete_url, created_at=order["created_at"])
+        self.assertIn("无法删除归档文件，维修工单未删除", self.client.get(failed.location).get_data(as_text=True))
+        self.assertEqual(len(list_repairs(self.database)), 1)
+        self.assertTrue(archive.is_file())
+
+        deleted = self.post(delete_url, created_at=order["created_at"])
+        self.assertEqual((deleted.status_code, deleted.location), (303, "/equipment/repairs"))
+        self.assertFalse(list_repairs(self.database))
+        self.assertFalse(archive.exists())
+        self.assertTrue(other_file.is_file())
+
+    def test_stale_repair_delete_does_not_remove_replacement(self):
+        self.login()
+        self.post("/equipment/repairs/new", reported_on="2024-08-01", fault="黑屏")
+        [original] = list_repairs(self.database)
+        delete_url = f"/equipment/repairs/{original['id']}/delete"
+        self.assertEqual(self.post(delete_url, created_at=original["created_at"]).status_code, 303)
+        self.post("/equipment/repairs/new", reported_on="2024-08-01", fault="无法启动")
+        [replacement] = list_repairs(self.database)
+        self.assertEqual(replacement["id"], original["id"])
+        self.assertEqual(self.post(delete_url, created_at=original["created_at"]).status_code, 404)
+        self.assertEqual([order["fault"] for order in list_repairs(self.database)], ["无法启动"])
+
+    def test_explicit_repair_edit_only_changes_the_selected_section(self):
+        self.login()
+        self.post("/equipment/devices/new", serial_no="HP2")
+        [device] = list_devices(self.database)
+        self.post("/equipment/repairs/new", device_id=device["id"], reported_on="2024-08-01", fault="黑屏")
+        [order] = list_repairs(self.database)
+        path = f"/equipment/repairs/{order['id']}"
+        self.post(path, status="维修中", action="检查线路")
+        self.post(path, signer="李四", signed_on="2024-08-03")
+        viewer = self.client.get(path).get_data(as_text=True)
+        report = {"reported_on": "2024-08-01", "fault": "偶发黑屏"}
+        cases = (
+            ("report", "报修信息", "fault", report, "偶发黑屏"),
+            ("repair", "维修记录", "action", {"status": "维修中", "action": "更换线路"}, "更换线路"),
+            ("signoff", "签收记录", "signer", {"signer": "王五", "signed_on": "2024-08-04"}, "王五"),
+        )
+        for section, label, field, values, expected in cases:
+            with self.subTest(section=section):
+                self.assertIn(f'href="{path}?edit={section}#{section}" aria-label="编辑{label}"', viewer)
+                edit_path = f"{path}?edit={section}"
+                page = self.client.get(edit_path).get_data(as_text=True)
+                self.assertIn('href="/equipment/repairs">取消</a>', page)
+                self.assertIn(f'name="{field}"', page)
+                other_fields = {"fault", "action", "signer"} - {field}
+                for other in other_fields:
+                    self.assertNotIn(f'name="{other}"', page)
+                    self.assertEqual(self.post(edit_path, **values, **{other: "不可修改"}).status_code, 400)
+                saved = self.post(edit_path, **values)
+                self.assertEqual((saved.status_code, saved.location), (303, "/equipment/repairs"))
+                viewer = self.client.get(path).get_data(as_text=True)
+                self.assertNotIn(f'name="{field}"', viewer)
+                self.assertIn(expected, viewer)
+        self.assertEqual(self.post(path, signer="不可修改").status_code, 400)
+        [edited] = list_repairs(self.database)
+        self.assertEqual((edited["fault"], edited["action"], edited["signer"]), ("偶发黑屏", "更换线路", "王五"))
 
     def test_new_repair_filters_devices_by_department_and_type(self):
         self.login()
@@ -145,7 +358,7 @@ class EquipmentAppTests(unittest.TestCase):
         self.post("/equipment/devices/new", serial_no="A-CAM", department="短驳组", device_type="摄像头")
         self.post("/equipment/devices/new", serial_no="B-PAD", department="仓库", device_type="工业平板")
         page = self.client.get("/equipment/repairs/new").get_data(as_text=True)
-        self.assertIn("创建维修工单", page)
+        self.assertIn("<h1>工单详情</h1>", page)
         self.assertNotIn("未填写", page)
         self.assertNotIn("发起", page)
         self.assertTrue(all(serial in page for serial in ("A-PAD", "A-CAM", "B-PAD")))
@@ -157,6 +370,41 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual(failed.status_code, 400)
         self.assertIn("B-PAD", failed.get_data(as_text=True))
         self.assertNotIn("A-PAD", failed.get_data(as_text=True))
+
+    def test_saves_and_exports_repair_without_a_device_after_database_upgrade(self):
+        self.login()
+        self.post("/equipment/devices/new", serial_no="HP1")
+        [device] = list_devices(self.database)
+        new_path = "/equipment/repairs/new"
+        self.post(new_path, device_id=device["id"], reported_on="2024-08-01", fault="已关联工单")
+        [existing] = list_repairs(self.database)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE repair_orders RENAME TO current_repairs")
+            connection.execute(REPAIR_ORDER_SCHEMA.format(table="repair_orders").replace(
+                "device_id INTEGER REFERENCES", "device_id INTEGER NOT NULL REFERENCES",
+            ))
+            connection.execute("INSERT INTO repair_orders SELECT * FROM current_repairs")
+            connection.execute("DROP TABLE current_repairs")
+        initialize(self.database)
+        initialize(self.database)
+        form = self.client.get(new_path).get_data(as_text=True)
+        self.assertIn('<select name="device_id">', form)
+        report = {"reported_on": "2024-08-02", "fault": "未关联工单", "plate_no": "沪A12345"}
+        self.assertEqual(self.post(new_path, device_id="9999", **report).status_code, 400)
+        created = self.post(new_path, device_id="", **report)
+        self.assertEqual((created.status_code, created.location), (303, "/equipment/repairs"))
+        standalone, preserved = list_repairs(self.database)
+        self.assertEqual((preserved["id"], preserved["device_id"]), (existing["id"], device["id"]))
+        self.assertEqual((standalone["device_id"], standalone["plate_no"]), (None, "沪A12345"))
+        path = f"/equipment/repairs/{standalone['id']}"
+        self.assertIn(f'href="{path}"', self.client.get(created.location).get_data(as_text=True))
+        self.assertIn("<dt>设备序列号</dt><dd>—</dd>", self.client.get(path).get_data(as_text=True))
+        self.assertEqual(self.post(path, status="已修复").status_code, 303)
+        [closed] = list_repairs(self.database, status="已修复")
+        self.assertEqual((closed["factory_repair"], closed["completed_on"]), ("否", ""))
+        self.assertEqual(list_devices(self.database)[0]["status"], "维修中")
+        with self.client.get(f"{path}/form.xlsx") as workbook:
+            self.assertEqual(workbook.status_code, 200)
 
     def test_inspection_plan_records_results_and_labelled_photos(self):
         self.login()
@@ -244,16 +492,42 @@ class EquipmentAppTests(unittest.TestCase):
 
     def test_equipment_navigation_highlights_the_requested_section(self):
         self.login()
-        for url, label in (
-            ("/equipment", "设备台账"), ("/equipment/repairs", "维修工单"),
-            ("/equipment/inspections", "巡检计划"), ("/equipment/vehicles", "车辆管理"),
+        for url, label, title in (
+            ("/equipment", "设备管理", "设备台账"), ("/equipment/repairs", "维修工单", "工单列表"),
+            ("/equipment/inspections", "巡检计划", "巡检计划"), ("/equipment/vehicles", "车辆管理", "车辆列表"),
         ):
             with self.subTest(url=url):
                 page = self.client.get(url).get_data(as_text=True)
                 self.assertIn('<a href="/">返回管理中台</a>', page)
                 self.assertEqual(re.findall(r'aria-current="page">([^<]+)', page), [label])
+                self.assertIn(f"<h1>{title}</h1>", page)
         self.assertIn("新建巡检计划", self.client.get("/equipment/inspections").get_data(as_text=True))
         self.assertIn('aria-current="location">巡检计划', self.client.get("/equipment/inspections/new").get_data(as_text=True))
+
+    def test_upgrades_existing_repair_orders_without_losing_signoff_access(self):
+        self.login()
+        self.post("/equipment/devices/new", serial_no="LEGACY", plate_no="沪A123")
+        [device] = list_devices(self.database)
+        self.post("/equipment/repairs/new", device_id=device["id"], reported_on="2024-08-01", fault="黑屏")
+        self.post("/equipment/repairs/new", device_id=device["id"], reported_on="2024-08-02", fault="无法启动")
+        self.post("/equipment/repairs/new", device_id=device["id"], reported_on="2024-08-03", fault="无法连接")
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE repair_orders SET action = ? WHERE reported_on = ?", ("更换摄像头", "2024-08-01"))
+            connection.execute("UPDATE repair_orders SET signer = ? WHERE reported_on = ?", ("原签收人", "2024-08-03"))
+            for column in ("plate_no", "factory_repair", "sent_on", "repair_saved", "signoff_saved"):
+                connection.execute(f"ALTER TABLE repair_orders DROP COLUMN {column}")
+        initialize(self.database)
+        initialize(self.database)
+        previously_signed, pending, previously_updated = list_repairs(self.database)
+        self.assertEqual((pending["plate_no"], pending["repair_saved"]), ("沪A123", 0))
+        self.assertEqual((previously_updated["plate_no"], previously_updated["repair_saved"]), ("沪A123", 1))
+        detail = self.client.get(f"/equipment/repairs/{previously_updated['id']}")
+        self.assertIn('id="signoff">签收记录', detail.get_data(as_text=True))
+        self.assertIn('name="signer"', detail.get_data(as_text=True))
+        self.assertEqual(previously_signed["signoff_saved"], 1)
+        locked = self.client.get(f"/equipment/repairs/{previously_signed['id']}").get_data(as_text=True)
+        self.assertIn("<dt>签收人</dt><dd>原签收人</dd>", locked)
+        self.assertNotIn('name="signer"', locked)
 
     def test_maintains_vehicles_without_changing_equipment(self):
         self.assertEqual(self.client.get("/equipment/vehicles").location, "/login")

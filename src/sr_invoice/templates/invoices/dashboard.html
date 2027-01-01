@@ -150,7 +150,6 @@
       <div class="table-wrap" tabindex="0" role="region" aria-label="发票列表">
         <table>
           <thead><tr>
-            <th scope="col">选择</th>
             <th scope="col">发票号码</th><th scope="col">发票科目</th><th scope="col">发票类型</th><th scope="col">发票种类</th><th scope="col">开票日期</th><th scope="col">购买方</th><th scope="col">销售方</th>
             <th scope="col" class="amount">价税合计</th><th scope="col">状态</th><th scope="col">操作</th>
           </tr></thead>
@@ -158,18 +157,14 @@
           {% for invoice in invoices %}
           {% set editing = edit_uid == invoice.uid %}
           {% set row_anchor = 'invoice-' ~ invoice.uid %}
-          <tr id="invoice-{{ invoice.uid }}">
-            <td><input type="checkbox" name="invoice_uid" value="{{ invoice.uid }}" form="invoice-booking-form" aria-label="选择发票 {{ invoice.number }}"></td>
+          <tr id="invoice-{{ invoice.uid }}" class="record-row">
             <th scope="row">
-              <a class="invoice-number" href="{{ url_for('.original_view', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
-              <details>
-                <summary>明细</summary>
-                <ul>
-                  {% for detail in invoice.details %}
-                  <li>{{ detail.projects }}<br>税率 {{ detail.rate }}% · 金额 ¥{{ '{:,.2f}'.format(detail.amount) }} · 税额 ¥{{ '{:,.2f}'.format(detail.tax) }}</li>
-                  {% endfor %}
-                </ul>
-              </details>
+              <div class="invoice-identity">
+                <label class="invoice-select">
+                  <input type="checkbox" name="invoice_uid" value="{{ invoice.uid }}" form="invoice-booking-form" aria-label="选择发票 {{ invoice.number }}">
+                </label>
+                <a class="invoice-number" href="{{ url_for('.original_view', uid=invoice.uid) }}" target="_blank" rel="noopener" title="查看发票原件">{{ invoice.number }}</a>
+              </div>
             </th>
             <td>
               {% if editing %}
@@ -207,6 +202,23 @@
                 <a class="secondary button-link" href="{{ url_for('.dashboard', edit=invoice.uid, _anchor=row_anchor, **row_url_args) }}">编辑<span class="sr-only">发票 {{ invoice.number }}</span></a>
               </div>
               {% endif %}
+            </td>
+          </tr>
+          <tr class="record-details-row">
+            <td colspan="10">
+              <details class="record-details">
+                <summary aria-label="发票 {{ invoice.number }} 明细">明细</summary>
+                <div class="record-details-panel" tabindex="0" role="region" aria-label="发票 {{ invoice.number }} 明细">
+                  {% for detail in invoice.details %}
+                  <dl class="record-detail-line">
+                    <div><dt>项目</dt><dd>{{ detail.projects }}</dd></div>
+                    <div><dt>税率</dt><dd class="numeric">{{ detail.rate }}%</dd></div>
+                    <div><dt>金额</dt><dd class="numeric">¥{{ '{:,.2f}'.format(detail.amount) }}</dd></div>
+                    <div><dt>税额</dt><dd class="numeric">¥{{ '{:,.2f}'.format(detail.tax) }}</dd></div>
+                  </dl>
+                  {% endfor %}
+                </div>
+              </details>
             </td>
           </tr>
           {% endfor %}

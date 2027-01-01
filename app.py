@@ -61,7 +61,9 @@ def create_app(
     def protect_responses(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        script_policy = "script-src 'self'; " if request.blueprint == "invoices" else ""
+        script_policy = "script-src 'self'; " if request.blueprint == "invoices" or request.endpoint in (
+            "equipment.repairs", "equipment.repair_detail", "equipment.new_repair",
+        ) else ""
         frame_policy = "frame-src 'self'; " if request.endpoint == "invoices.original_view" else ""
         frame_ancestors = "'self'" if request.endpoint == "invoices.original" else "'none'"
         response.headers["Content-Security-Policy"] = (

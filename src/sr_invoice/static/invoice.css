@@ -56,15 +56,15 @@ thead th { background: var(--parchment); white-space: nowrap; }
 tbody th { font-weight: 400; }
 tbody tr:last-child > * { border-bottom: 0; }
 summary { cursor: pointer; color: var(--blue); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.invoice-identity { display: flex; align-items: center; gap: 8px; }
+.invoice-select { display: grid; place-items: center; flex: none; width: 24px; height: 24px; cursor: pointer; }
+.invoice-select input { width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; cursor: pointer; }
 .invoice-number { display: block; color: var(--blue); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tax-id { display: block; font-size: 12px; margin-top: 4px; white-space: nowrap; }
 .invoice-actions { display: grid; gap: 8px; justify-items: start; }
 .register td select { min-width: 96px; }
 .register .category-add input { min-width: 120px; }
 .button-link { display: inline-block; text-decoration: none; }
-details p, details ul { margin-block: 8px; }
-details ul { min-width: 215px; padding-left: 17px; }
-details li + li { margin-top: 8px; }
 .numeric, .amount, .stats dd { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .amount { text-align: right; }
 .status { display: inline-block; white-space: nowrap; border-radius: 9999px; background: var(--parchment); padding: 4px 12px; }

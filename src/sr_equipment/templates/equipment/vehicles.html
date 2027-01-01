@@ -1,8 +1,8 @@
 {% extends "equipment/layout.html" %}
-{% block title %}车辆管理 · 企业运营管理系统{% endblock %}
+{% block title %}车辆列表 · 企业运营管理系统{% endblock %}
 {% block page %}
 <header class="page-header">
-  <h1>车辆管理</h1>
+  <h1>车辆列表</h1>
   <a class="primary" href="{{ url_for('equipment.vehicle_form') }}">新增车辆</a>
 </header>
 <p class="muted">共 {{ vehicles|length }} 辆车。车辆档案独立维护，修改不会覆盖设备台账中的信息。</p>

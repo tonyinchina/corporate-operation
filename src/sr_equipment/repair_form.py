@@ -14,6 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 TEMPLATE = Path(__file__).resolve().parent / "forms/repair_order.xlsx"
 SHEET = "xl/worksheets/sheet1.xml"
 VML = "xl/drawings/vmlDrawing1.vml"
+STYLES = "xl/styles.xml"
 DATE_STYLE = "16"
 LINE_WIDTH = 64
 # 复选框：控件属性文件序号 → VML 图形 ID
@@ -89,16 +90,29 @@ def fill_repair_order(order, template: Path = TEMPLATE) -> bytes:
         ("C4", order["customer"]), ("H4", contact), ("C5", order["device_type"]),
         ("C6", order["model"]), ("H6", order["serial_no"]), ("H29", order["remaining_issue"]),
         ("C32", order["signer"]), ("H32", order["signed_on"]),
+        ("F9", "车牌号："), ("H9", order["plate_no"]), ("A12", "故障描述："),
+        ("F18", "是否返厂："), ("H18", order["factory_repair"] or "否"),
+        ("A25", "签收记录："),
     ):
         sheet = set_cell(sheet, ref, value or "")
-    for ref, field in (("H5", "installed_on"), ("C7", "reported_on"), ("H7", "accepted_on")):
+    for ref, field in (
+        ("H5", "installed_on"), ("C7", "reported_on"), ("H7", "accepted_on"),
+    ):
         sheet = set_cell(sheet, ref, order[field] or "", as_date=True)
     for field, (column, rows) in MULTILINE_CELLS.items():
         for row, line in zip(rows, wrap(order[field] or "", len(rows))):
             sheet = set_cell(sheet, f"{column}{row}", line)
     number = f'<row r="2" spans="1:10"><c r="I2" t="inlineStr"><is><t>工单号：{escape(order["order_no"])}</t></is></c></row>'
     sheet = re.sub(r'<row r="2".*?</row>|<row r="2"[^>]*/>', "", sheet, flags=re.S)
+    # C 列默认宽度放不下完整日期，会显示为 #######
+    sheet = sheet.replace(
+        '<col min="3" max="5" width="9.06640625" style="1"/>',
+        '<col min="3" max="3" width="11" style="1" customWidth="1"/>'
+        '<col min="4" max="5" width="9.06640625" style="1"/>',
+    )
     parts[SHEET] = sheet.replace('<row r="3"', number + '<row r="3"', 1).encode()
+    # 模板日期格式只到月份，报修、接修时间需显示到日
+    parts[STYLES] = parts[STYLES].replace(b'formatCode="yyyy/mm"', b'formatCode="yyyy/mm/dd"')
     for (field, option), (index, shape) in CHECKBOXES.items():
         set_checkbox(parts, index, shape, order[field] == option)
     output = BytesIO()
