@@ -1,8 +1,8 @@
 {% extends "equipment/layout.html" %}
-{% block title %}设备台账 · 企业运营管理系统{% endblock %}
+{% block title %}设备列表 · 企业运营管理系统{% endblock %}
 {% block page %}
 <header class="page-header">
-  <h1>设备台账</h1>
+  <h1>设备列表</h1>
   <a class="primary" href="{{ url_for('equipment.new_device') }}">新增设备</a>
 </header>
 <form method="get" class="device-filters" role="search">
@@ -31,13 +31,13 @@
         {% for value in statuses %}<option{% if filters.status == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
       </select>
     </label>
-  </div>
-  <div class="filters device-filter-search">
-    <label class="page-size"><span class="sr-only">每页设备条数</span>
+    <label><span class="sr-only">每页设备条数</span>
       <select name="page_size">
         {% for size in page_sizes %}<option value="{{ size }}"{% if page_size == size %} selected{% endif %}>每页 {{ size }} 条</option>{% endfor %}
       </select>
     </label>
+  </div>
+  <div class="filters device-filter-search">
     <label class="grow"><span class="sr-only">关键字</span>
       <input type="search" name="q" value="{{ filters.q }}" placeholder="序列号、型号、车牌、物联网卡、终端ID、联系人">
     </label>

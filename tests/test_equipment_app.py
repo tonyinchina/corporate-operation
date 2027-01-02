@@ -744,7 +744,7 @@ class EquipmentAppTests(unittest.TestCase):
     def test_equipment_navigation_highlights_the_requested_section(self):
         self.login()
         for url, label, title in (
-            ("/equipment", "设备管理", "设备台账"), ("/equipment/repairs", "维修工单", "工单列表"),
+            ("/equipment", "设备列表", "设备列表"), ("/equipment/repairs", "维修工单", "工单列表"),
             ("/equipment/inspections", "巡检计划", "巡检计划"), ("/equipment/vehicles", "车辆管理", "车辆列表"),
         ):
             with self.subTest(url=url):

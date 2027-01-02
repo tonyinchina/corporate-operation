@@ -15,7 +15,7 @@
       {% elif active_tab == 'equipment.vehicle_form' %}
         {% set active_tab = 'equipment.vehicles' %}
       {% endif %}
-      {% for endpoint, label in [('equipment.devices', '设备管理'), ('equipment.repairs', '维修工单'), ('equipment.inspections', '巡检计划'), ('equipment.vehicles', '车辆管理')] %}
+      {% for endpoint, label in [('equipment.devices', '设备列表'), ('equipment.repairs', '维修工单'), ('equipment.inspections', '巡检计划'), ('equipment.vehicles', '车辆管理')] %}
       <a href="{{ url_for(endpoint) }}"{% if active_tab == endpoint %} aria-current="{{ 'page' if request.endpoint == endpoint else 'location' }}"{% endif %}>{{ label }}</a>
       {% endfor %}
     </nav>

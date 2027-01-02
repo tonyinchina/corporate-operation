@@ -16,7 +16,6 @@ a.primary, a.secondary { display: inline-block; text-decoration: none; }
 .filters .grow { flex: 3 1 280px; }
 .device-filters { display: grid; gap: 12px; font-size: 14px; }
 .device-filters .filters > label { flex-basis: 130px; min-width: 0; }
-.device-filter-search > label.page-size { flex: none; }
 .device-filter-search > label.grow { flex: 1 1 140px; max-width: 380px; }
 .header-actions, .pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .pagination { justify-content: center; }
