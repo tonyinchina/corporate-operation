@@ -14,6 +14,12 @@ a.primary, a.secondary { display: inline-block; text-decoration: none; }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .filters label { flex: 1 1 180px; }
 .filters .grow { flex: 3 1 280px; }
+.device-filters { display: grid; gap: 12px; font-size: 14px; }
+.device-filters .filters > label { flex-basis: 130px; min-width: 0; }
+.device-filter-search > label.page-size { flex: none; }
+.device-filter-search > label.grow { flex: 1 1 140px; max-width: 380px; }
+.header-actions, .pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.pagination { justify-content: center; }
 .table-wrap { overflow-x: auto; background: var(--canvas); border: 1px solid var(--hairline); border-radius: 18px; }
 .card .table-wrap { border-radius: 8px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }

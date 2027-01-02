@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import date
+from html import unescape
 from io import BytesIO
 import json
 from os import environ
@@ -9,7 +10,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 from zipfile import ZipFile
 
 from PIL import Image
@@ -111,6 +112,99 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertIn('<th scope="col">设备类别</th>', listing)
         self.assertIn("<td>非车载设备</td>", listing)
 
+    def test_device_list_filters_before_pagination_and_returns_to_original_page(self):
+        self.login()
+        new_path = "/equipment/devices/new"
+        filters = {
+            "q": "MATCH", "device_category": "非车载设备", "device_type": "手持终端", "department": "作业部", "status": "在用",
+        }
+        attributes = {key: value for key, value in filters.items() if key != "q"}
+        for index in range(1, 22):
+            self.assertEqual(self.post(new_path, serial_no=f"MATCH-{index:02d}", **attributes).status_code, 303)
+        for serial, override in (
+            ("MATCH-CATEGORY", {"device_category": "车载设备"}),
+            ("MATCH-TYPE", {"device_type": "平板"}),
+            ("MATCH-DEPARTMENT", {"department": "其他部门"}),
+            ("MATCH-STATUS", {"status": "备用"}),
+            ("OTHER", {}),
+        ):
+            self.assertEqual(self.post(new_path, serial_no=serial, **(attributes | override)).status_code, 303)
+
+        default_page = self.client.get("/equipment", query_string=filters).get_data(as_text=True)
+        self.assertIn("显示第 1–20 台，共 21 台设备", default_page)
+        self.assertNotIn(">MATCH-21</a>", default_page)
+
+        params = {**filters, "page_size": "10"}
+        first_page = self.client.get("/equipment", query_string=params).get_data(as_text=True)
+        self.assertIn("<option selected>非车载设备</option>", first_page)
+        self.assertIn("<option selected>手持终端</option>", first_page)
+        self.assertIn('<option value="10" selected>', first_page)
+        self.assertNotIn('rel="prev"', first_page)
+        next_url = unescape(re.search(r'rel="next" href="([^"]+)"', first_page)[1])
+        self.assertEqual(
+            parse_qs(urlsplit(next_url).query), {key: [value] for key, value in (params | {"page": "2"}).items()},
+        )
+        second_page = self.client.get(next_url).get_data(as_text=True)
+        self.assertIn("显示第 11–20 台，共 21 台设备", second_page)
+        self.assertIn("第 2 页，共 3 页", second_page)
+        self.assertEqual(re.findall(r">(MATCH-\d+)</a>", second_page), [f"MATCH-{i:02d}" for i in range(11, 21)])
+        prev_url = unescape(re.search(r'rel="prev" href="([^"]+)"', second_page)[1])
+        self.assertEqual(self.client.get(prev_url).get_data(as_text=True), first_page)
+
+        detail_url = unescape(re.search(r'<a href="([^"]+)">MATCH-11</a>', second_page)[1])
+        detail = self.client.get(detail_url).get_data(as_text=True)
+        return_url = unescape(re.search(r'<a class="secondary" href="([^"]+)">返回设备列表</a>', detail)[1])
+        self.assertEqual(urlsplit(return_url).path, "/equipment")
+        self.assertEqual(parse_qs(urlsplit(return_url).query), parse_qs(urlsplit(next_url).query))
+        self.assertEqual(self.client.get(return_url).get_data(as_text=True), second_page)
+        direct_detail = self.client.get(urlsplit(detail_url).path).get_data(as_text=True)
+        self.assertIn('href="/equipment">返回设备列表</a>', direct_detail)
+
+        last = self.client.get("/equipment", query_string={**params, "page": "999"}).get_data(as_text=True)
+        self.assertIn("显示第 21–21 台，共 21 台设备", last)
+        self.assertIn(">MATCH-21</a>", last)
+        self.assertNotIn('rel="next"', last)
+
+    def test_device_list_handles_empty_results_and_invalid_pagination(self):
+        self.login()
+        empty = self.client.get("/equipment", query_string={"device_type": "不存在", "page": "2"})
+        self.assertEqual(empty.status_code, 200)
+        self.assertIn("共 0 台设备", empty.get_data(as_text=True))
+        self.assertNotIn('aria-label="设备列表分页"', empty.get_data(as_text=True))
+        for query, message in (
+            ("page=0", "设备列表页码无效"),
+            ("page=abc", "设备列表页码无效"),
+            ("page_size=11", "设备列表每页条数无效"),
+            ("device_category=unknown", "设备类别筛选无效"),
+        ):
+            with self.subTest(query=query):
+                response = self.client.get(f"/equipment?{query}")
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(message, response.get_data(as_text=True))
+
+    def test_device_receipt_date_is_displayed_and_editable(self):
+        self.login()
+        new_path = "/equipment/devices/new"
+        created = self.post(new_path, serial_no="D1", installed_on="2024-09-01", received_on="2024.8.13")
+        self.assertEqual(created.status_code, 303)
+        path = created.location
+        detail = self.client.get(path).get_data(as_text=True)
+        self.assertIn("<dt>签收日期</dt><dd>2024-08-13</dd>", detail)
+        self.assertIn("<dt>首次安装日期</dt><dd>2024-09-01</dd>", detail)
+        listing = self.client.get("/equipment").get_data(as_text=True)
+        self.assertIn('<th scope="col">签收日期</th>', listing)
+        self.assertIn("<td>2024-08-13</td>", listing)
+        edit_path = f"{path}/edit"
+        form = self.client.get(edit_path).get_data(as_text=True)
+        self.assertIn('签收日期<input type="date" name="received_on" value="2024-08-13">', form)
+
+        invalid = self.post(edit_path, serial_no="D1", received_on="2025-02-29")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("签收日期格式无效", invalid.get_data(as_text=True))
+        self.assertEqual(list_devices(self.database)[0]["received_on"], "2024-08-13")
+        self.assertEqual(self.post(edit_path, serial_no="D1", received_on="").status_code, 303)
+        self.assertIn("<dt>签收日期</dt><dd>—</dd>", self.client.get(path).get_data(as_text=True))
+
     def test_device_edit_uses_configured_types_and_active_vehicles(self):
         self.login()
         created = self.post(
@@ -210,6 +304,17 @@ class EquipmentAppTests(unittest.TestCase):
             connection.execute("UPDATE devices SET device_category = '非车载设备'")
         initialize(self.database)
         self.assertEqual(list_devices(self.database)[0]["device_category"], "非车载设备")
+
+    def test_migrates_existing_devices_without_inferring_receipt_date(self):
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE devices DROP COLUMN received_on")
+            connection.execute(
+                "INSERT INTO devices (serial_no, installed_on, created_at, updated_at) "
+                "VALUES ('LEGACY', '2024-02-01', '2024-01-01', '2024-01-01')"
+            )
+        initialize(self.database)
+        [device] = list_devices(self.database)
+        self.assertEqual((device["installed_on"], device["received_on"]), ("2024-02-01", ""))
 
     def test_repair_order_lifecycle_workbook_and_signed_archive(self):
         self.login()
@@ -768,6 +873,21 @@ class EquipmentAppTests(unittest.TestCase):
         self.assertEqual((repair["reported_on"], repair["status"]), ("2025-07-23", "已修复"))
         [inspection] = list_inspections(self.database)
         self.assertEqual((inspection["period"], inspection["result"], inspection["findings"]), ("2025-Q2", "未记录", "电源线老化"))
+
+    def test_imports_device_receipt_date_and_uses_purchase_order_as_contract_fallback(self):
+        source = self.root / "devices.csv"
+        source.write_text(
+            "设备序列号,签收日期,采购订单号,PACTL合同编号\n"
+            "D1,2024.8.13,PO-1,\n"
+            "D2,2025-02-29,PO-2,合同-2\n",
+            encoding="utf-8",
+        )
+        report = import_device_list(self.database, source, None)
+        self.assertEqual(report["devices"], 2)
+        self.assertEqual(report["warnings"], ["第 3 行：签收日期格式无效：2025-02-29，已留空"])
+        devices = {device["serial_no"]: device for device in list_devices(self.database)}
+        self.assertEqual((devices["D1"]["received_on"], devices["D1"]["contract_no"]), ("2024-08-13", "PO-1"))
+        self.assertEqual((devices["D2"]["received_on"], devices["D2"]["contract_no"]), ("", "合同-2"))
 
     def test_imports_devices_only_and_seeds_vehicles_without_overwriting_edits(self):
         source = self.root / "fleet.csv"

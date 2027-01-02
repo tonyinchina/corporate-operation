@@ -12,13 +12,14 @@ EQUIPMENT_DATABASE = ROOT / "data/equipment.sqlite3"
 DEVICE_FIELDS = {
     "serial_no": "设备序列号", "model": "设备型号", "device_type": "设备类型", "device_category": "设备类别",
     "status": "使用状态", "vehicle_type": "车辆类型", "department": "设备使用部门",
-    "plate_no": "车牌号", "installed_on": "首次安装日期", "iot_card": "物联网卡号",
+    "plate_no": "车牌号", "installed_on": "首次安装日期", "received_on": "签收日期", "iot_card": "物联网卡号",
     "old_iot_card": "原物联网卡号", "old_plate_no": "原车牌号", "network": "内网/外网",
     "project": "归属项目", "contract_no": "PACTL合同编号", "cost_center_asset": "成本中心（固资）",
     "traffic_department": "流量费用归属部门",
     "terminal_id": "终端ID", "vehicle_id": "车辆ID", "contact": "联系人", "phone": "联系电话",
     "remark": "备注",
 }
+DEVICE_DATE_FIELDS = ("installed_on", "received_on")
 DEVICE_STATUSES = ("在用", "维修中", "备用", "报废")
 DEVICE_CATEGORIES = ("车载设备", "非车载设备")
 DEVICE_CATEGORY_COLUMN = (
@@ -161,6 +162,8 @@ def initialize(database: Path) -> None:
         device_columns = {row["name"] for row in connection.execute("PRAGMA table_info(devices)")}
         if "device_category" not in device_columns:
             connection.execute(f"ALTER TABLE devices ADD COLUMN {DEVICE_CATEGORY_COLUMN}")
+        if "received_on" not in device_columns:
+            connection.execute("ALTER TABLE devices ADD COLUMN received_on TEXT NOT NULL DEFAULT ''")
         vehicle_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vehicles)")}
         if "in_service" not in vehicle_columns:
             connection.execute(f"ALTER TABLE vehicles ADD COLUMN {VEHICLE_IN_SERVICE_COLUMN}")
@@ -236,7 +239,8 @@ def clean_device(form) -> dict[str, str]:
         raise EquipmentError(f"使用状态无效：{values['status']}")
     if values["network"] not in ("", *NETWORKS):
         raise EquipmentError(f"网络模式取值无效：{values['network']}")
-    values["installed_on"] = normalize_date(values["installed_on"], "首次安装日期")
+    for field in DEVICE_DATE_FIELDS:
+        values[field] = normalize_date(values[field], DEVICE_FIELDS[field])
     return values
 
 
@@ -277,11 +281,15 @@ def find_device(database: Path, device_id: int) -> sqlite3.Row | None:
 
 def list_devices(
     database: Path, q: str = "", department: str = "", status: str = "", device_type: str = "",
+    *, device_category: str = "",
 ) -> list[sqlite3.Row]:
     clauses, params = [], []
     if device_type:
         clauses.append("d.device_type = ?")
         params.append(device_type)
+    if device_category:
+        clauses.append("d.device_category = ?")
+        params.append(device_category)
     if q:
         clauses.append("(" + " OR ".join(f"d.{field} LIKE ?" for field in SEARCH_FIELDS) + ")")
         params += [f"%{q}%"] * len(SEARCH_FIELDS)

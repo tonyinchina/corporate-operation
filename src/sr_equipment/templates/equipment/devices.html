@@ -5,39 +5,68 @@
   <h1>设备台账</h1>
   <a class="primary" href="{{ url_for('equipment.new_device') }}">新增设备</a>
 </header>
-<form method="get" class="filters" role="search">
-  <label class="grow"><span class="sr-only">关键字</span>
-    <input type="search" name="q" value="{{ filters.q }}" placeholder="序列号、型号、车牌、物联网卡、终端ID、联系人">
-  </label>
-  <label><span class="sr-only">使用部门</span>
-    <select name="department">
-      <option value="">全部部门</option>
-      {% for value in departments %}<option{% if filters.department == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
-    </select>
-  </label>
-  <label><span class="sr-only">使用状态</span>
-    <select name="status">
-      <option value="">全部状态</option>
-      {% for value in statuses %}<option{% if filters.status == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
-    </select>
-  </label>
-  <button type="submit" class="secondary">筛选</button>
+<form method="get" class="device-filters" role="search">
+  <div class="filters">
+    <label><span class="sr-only">设备类别</span>
+      <select name="device_category">
+        <option value="">全部设备类别</option>
+        {% for value in categories %}<option{% if filters.device_category == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select>
+    </label>
+    <label><span class="sr-only">设备类型</span>
+      <select name="device_type">
+        <option value="">全部设备类型</option>
+        {% for value in device_types %}<option{% if filters.device_type == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select>
+    </label>
+    <label><span class="sr-only">使用部门</span>
+      <select name="department">
+        <option value="">全部部门</option>
+        {% for value in departments %}<option{% if filters.department == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select>
+    </label>
+    <label><span class="sr-only">使用状态</span>
+      <select name="status">
+        <option value="">全部状态</option>
+        {% for value in statuses %}<option{% if filters.status == value %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select>
+    </label>
+  </div>
+  <div class="filters device-filter-search">
+    <label class="page-size"><span class="sr-only">每页设备条数</span>
+      <select name="page_size">
+        {% for size in page_sizes %}<option value="{{ size }}"{% if page_size == size %} selected{% endif %}>每页 {{ size }} 条</option>{% endfor %}
+      </select>
+    </label>
+    <label class="grow"><span class="sr-only">关键字</span>
+      <input type="search" name="q" value="{{ filters.q }}" placeholder="序列号、型号、车牌、物联网卡、终端ID、联系人">
+    </label>
+    <button type="submit" class="secondary">筛选</button>
+  </div>
 </form>
-<p class="muted">共 {{ devices|length }} 台设备</p>
+<p class="muted">{% if devices %}显示第 {{ offset + 1 }}–{{ offset + devices|length }} 台，共 {{ total }} 台设备{% else %}共 0 台设备{% endif %}</p>
 <div class="table-wrap"><table>
   <thead><tr>
     <th scope="col">设备序列号</th><th scope="col">设备型号</th><th scope="col">设备类型</th><th scope="col">设备类别</th><th scope="col">车牌号</th>
-    <th scope="col">使用部门</th><th scope="col">使用状态</th><th scope="col">首次安装</th><th scope="col">待修</th><th scope="col">最近巡检</th>
+    <th scope="col">使用部门</th><th scope="col">使用状态</th><th scope="col">首次安装</th><th scope="col">签收日期</th><th scope="col">待修</th><th scope="col">最近巡检</th>
   </tr></thead>
   <tbody>
   {% for device in devices %}
   <tr>
-    <th scope="row"><a href="{{ url_for('equipment.device_detail', device_id=device.id) }}">{{ device.serial_no }}</a></th>
+    <th scope="row"><a href="{{ url_for('equipment.device_detail', device_id=device.id, **detail_args) }}">{{ device.serial_no }}</a></th>
     <td>{{ device.model or '—' }}</td><td>{{ device.device_type or '—' }}</td><td>{{ device.device_category }}</td><td>{{ device.plate_no or '—' }}</td>
     <td>{{ device.department or '—' }}</td><td>{{ device.status }}</td><td>{{ device.installed_on or '—' }}</td>
+    <td>{{ device.received_on or '—' }}</td>
     <td>{{ device.open_repairs or '—' }}</td><td>{{ device.last_inspected or '—' }}</td>
   </tr>
-  {% else %}<tr><td colspan="10" class="muted">暂无设备。</td></tr>{% endfor %}
+  {% else %}<tr><td colspan="11" class="muted">暂无设备。</td></tr>{% endfor %}
   </tbody>
 </table></div>
+{% if page_count > 1 %}
+<nav class="pagination" aria-label="设备列表分页">
+  {% if page > 1 %}<a class="secondary" rel="prev" href="{{ url_for('equipment.devices', page=page - 1 if page > 2 else none, **list_args) }}">上一页</a>{% endif %}
+  <span class="muted">第 {{ page }} 页，共 {{ page_count }} 页</span>
+  {% if page < page_count %}<a class="secondary" rel="next" href="{{ url_for('equipment.devices', page=page + 1, **list_args) }}">下一页</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

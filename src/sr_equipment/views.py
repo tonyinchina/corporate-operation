@@ -7,6 +7,7 @@ from flask import (
     Blueprint, abort, current_app, flash, redirect, render_template, request, send_file, session, url_for,
 )
 
+from ..web.pagination import DEFAULT_PAGE_SIZE, PAGE_SIZES, last_page, pagination_args
 from .equipment_db import (
     DEVICE_CATEGORIES, DEVICE_FIELDS, DEVICE_STATUSES, INSPECTION_RESULTS, ISSUE_OPTIONS, NETWORKS, PENDING_RESULT, PERIOD_PATTERN,
     REPAIR_STATUSES, SIGNOFF_FIELDS, VEHICLE_FIELDS, YES_NO, EquipmentError, add_photo, add_plan_devices, clean_device, connect,
@@ -25,6 +26,7 @@ from .voucher_ocr import recognize_voucher
 
 
 PHOTO_ROWS = 6
+DEVICE_FILTERS = ("q", "department", "status", "device_category", "device_type")
 MAX_PHOTO_UPLOAD = 100 * 1024 * 1024
 # 端点 → (请求体上限, 表单项上限)，由 app.py 在 CSRF 校验前应用
 REQUEST_LIMITS = {
@@ -157,12 +159,26 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
 
     @blueprint.get("/equipment")
     def devices():
-        filters = {key: request.args.get(key, "").strip() for key in ("q", "department", "status")}
+        filters = {key: request.args.get(key, "").strip() for key in DEVICE_FILTERS}
         if filters["status"] and filters["status"] not in DEVICE_STATUSES:
             abort(400, description="使用状态筛选无效。")
+        if filters["device_category"] and filters["device_category"] not in DEVICE_CATEGORIES:
+            abort(400, description="设备类别筛选无效。")
+        page, page_size = pagination_args("设备")
+        matched = list_devices(database, **filters)
+        total = len(matched)
+        page_count = last_page(total, page_size)
+        page = min(page, page_count)
+        offset = (page - 1) * page_size
+        list_args: dict[str, str | int] = {key: value for key, value in filters.items() if value}
+        if page_size != DEFAULT_PAGE_SIZE:
+            list_args["page_size"] = page_size
+        detail_args = {**list_args, "page": page} if page > 1 else list_args
         return render_template(
-            "equipment/devices.html", devices=list_devices(database, **filters), filters=filters,
-            departments=list_departments(database), statuses=DEVICE_STATUSES,
+            "equipment/devices.html", devices=matched[offset:offset + page_size], filters=filters,
+            departments=list_departments(database), statuses=DEVICE_STATUSES, categories=DEVICE_CATEGORIES,
+            device_types=list_device_types(database), total=total, offset=offset, page=page, page_count=page_count,
+            page_size=page_size, page_sizes=PAGE_SIZES, list_args=list_args, detail_args=detail_args,
         )
 
     @blueprint.route("/equipment/devices/new", methods=["GET", "POST"])
@@ -176,8 +192,9 @@ def create_blueprint(database: Path, files_root: Path | None = None, selection_c
     @blueprint.get("/equipment/devices/<int:device_id>")
     def device_detail(device_id):
         device = device_or_404(device_id)
+        list_args = {key: request.args[key] for key in (*DEVICE_FILTERS, "page", "page_size") if key in request.args}
         return render_template(
-            "equipment/device_detail.html", device=device, fields=DEVICE_FIELDS,
+            "equipment/device_detail.html", device=device, fields=DEVICE_FIELDS, list_args=list_args,
             repairs=list_repairs(database, device_id=device_id),
             inspections=list_inspections(database, device_id=device_id),
         )

@@ -6,7 +6,10 @@
     <p class="eyebrow">{{ device.device_type or '设备' }} · {{ device.status }}</p>
     <h1>{{ device.serial_no }}</h1>
   </div>
-  <a class="secondary" href="{{ url_for('equipment.edit_device', device_id=device.id) }}">编辑台账</a>
+  <div class="header-actions">
+    <a class="secondary" href="{{ url_for('equipment.devices', **list_args) }}">返回设备列表</a>
+    <a class="secondary" href="{{ url_for('equipment.edit_device', device_id=device.id) }}">编辑台账</a>
+  </div>
 </header>
 
 <section class="card">

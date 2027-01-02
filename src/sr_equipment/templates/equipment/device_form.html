@@ -10,7 +10,7 @@
 <form method="post" class="card">
   <input type="hidden" name="csrf" value="{{ session.csrf }}">
   <div class="form-grid">
-    {% for field, label in fields.items() if field not in ('status', 'network', 'installed_on', 'remark') and not (device and field in ('vehicle_type', 'contact', 'phone')) %}
+    {% for field, label in fields.items() if field not in ('status', 'network', 'installed_on', 'received_on', 'remark') and not (device and field in ('vehicle_type', 'contact', 'phone')) %}
     {% if field == 'device_category' %}
     <label>{{ label }}
       <select name="{{ field }}">{% for value in categories %}<option{% if values.get(field) == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select>
@@ -35,7 +35,9 @@
     </label>
     {% endif %}
     {% endfor %}
-    <label>首次安装日期<input type="date" name="installed_on" value="{{ values.get('installed_on') or '' }}"></label>
+    {% for field in ('installed_on', 'received_on') %}
+    <label>{{ fields[field] }}<input type="date" name="{{ field }}" value="{{ values.get(field) or '' }}"></label>
+    {% endfor %}
     <label>使用状态
       <select name="status">{% for value in statuses %}<option{% if values.get('status') == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select>
     </label>

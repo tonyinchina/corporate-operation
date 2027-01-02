@@ -4,8 +4,9 @@ from pathlib import Path
 import re
 
 from .equipment_db import (
-    DEVICE_FIELDS, EQUIPMENT_DATABASE, REPAIR_STATUSES, UNRECORDED_RESULT, VEHICLE_FIELDS, EquipmentError, clean_device,
-    connect, initialize, insert_device, insert_inspection, insert_repair, insert_vehicle, normalize_date,
+    DEVICE_DATE_FIELDS, DEVICE_FIELDS, EQUIPMENT_DATABASE, REPAIR_STATUSES, UNRECORDED_RESULT, VEHICLE_FIELDS,
+    EquipmentError, clean_device, connect, initialize, insert_device, insert_inspection, insert_repair, insert_vehicle,
+    normalize_date,
 )
 
 
@@ -91,11 +92,14 @@ def import_device_list(database: Path, source: Path, year: int | None, *, seed_v
                 report["skipped"].append(f"第 {line} 行：设备序列号 {serial} 已在系统中")
                 continue
             form = {field: row.get(label) for field, label in DEVICE_FIELDS.items()}
-            try:
-                form["installed_on"] = normalize_date(form["installed_on"], "首次安装日期")
-            except EquipmentError as error:
-                report["warnings"].append(f"第 {line} 行：{error}，已留空")
-                form["installed_on"] = ""
+            if not (form["contract_no"] or "").strip():
+                form["contract_no"] = row.get("采购订单号")
+            for field in DEVICE_DATE_FIELDS:
+                try:
+                    form[field] = normalize_date(form[field], DEVICE_FIELDS[field])
+                except EquipmentError as error:
+                    report["warnings"].append(f"第 {line} 行：{error}，已留空")
+                    form[field] = ""
             if year is not None:
                 entries, notes = split_repairs(row, line, report)
                 form["remark"] = "；".join(filter(None, [(form["remark"] or "").strip(), *notes]))

@@ -11,6 +11,7 @@ from flask import Blueprint, abort, current_app, flash, redirect, render_templat
 from openpyxl import Workbook
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from ..web.pagination import DEFAULT_PAGE_SIZE, PAGE_SIZES, last_page, pagination_args
 from .import_invoices import (
     BUYER_COLUMNS, ImportLog, ImportLogError, InvoiceError, archive_year, atomic_text_writer, write_import_log,
 )
@@ -36,25 +37,6 @@ SELECTION_CACHE_LOCK = Lock()
 SELECTION_FIELDS = ("invoice_type", "kind", "category")
 FILTER_FIELDS = ("q", "status", "invoice_type", "issued_month", "category", "kind", "seller", "buyer")
 COUNTERPARTIES = {"expense": ("seller", "销售方"), "sales": ("buyer", "购买方")}
-DEFAULT_PAGE_SIZE = 20
-PAGE_SIZES = (10, DEFAULT_PAGE_SIZE, 50, 100)
-
-
-def pagination_args() -> tuple[int, int]:
-    page = request.args.get("page", default=None, type=int) if "page" in request.args else 1
-    page_size = (
-        request.args.get("page_size", default=None, type=int)
-        if "page_size" in request.args else DEFAULT_PAGE_SIZE
-    )
-    if page is None or page < 1:
-        abort(400, description="发票列表页码无效。")
-    if page_size is None or page_size not in PAGE_SIZES:
-        abort(400, description="发票列表每页条数无效。")
-    return page, page_size
-
-
-def last_page(total: int, page_size: int) -> int:
-    return max(1, (total + page_size - 1) // page_size)
 
 
 def validate_options(values: object) -> list[str]:
@@ -153,7 +135,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
     def render_dashboard(error=None, *, edit_uid=None, edit_values=None, options=None, proposed_category=None):
         filters = filter_args()
-        page, page_size = pagination_args()
+        page, page_size = pagination_args("发票")
         invoice_type = filters["invoice_type"]
         party, party_label = COUNTERPARTIES[invoice_type]
         invoices = list_invoices(database)
@@ -359,7 +341,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         if status not in {"booked", "pending"}:
             abort(400, description="发票状态无效。")
         filters = filter_args()
-        page, page_size = pagination_args()
+        page, page_size = pagination_args("发票")
         uids = set(request.form.getlist("invoice_uid"))
         if not uids:
             flash("请至少选择一张发票。", "booking")
@@ -391,7 +373,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
 
     @invoices_blueprint.post("/invoices/<uid>/edit")
     def edit_invoice(uid):
-        _, page_size = pagination_args()
+        _, page_size = pagination_args("发票")
         matches = list_invoices(database, uid=uid)
         if not matches:
             abort(404, description="找不到该发票。")
