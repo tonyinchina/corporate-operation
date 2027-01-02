@@ -132,7 +132,14 @@ class InvoiceAppTests(unittest.TestCase):
         self.assertIn("<h1>发票台账</h1>", ledger)
         self.assertIn('<a href="/">返回管理中台</a>', ledger)
         self.assertIn("/invoices/static/invoice.css", ledger)
-        self.assertRegex(ledger, r'<button type="submit" class="primary [^"]+">识别文件夹</button>')
+        self.assertIn('aria-controls="upload-dialog">上传发票</button>', ledger)
+        self.assertNotIn("扫描并导入", ledger)
+        self.assertNotIn("上传归档：", ledger)
+        dialog = re.search(r'<dialog\b[^>]*\bid="upload-dialog"[^>]*>(.*?)</dialog>', ledger, re.DOTALL)
+        self.assertIsNotNone(dialog)
+        self.assertIn('action="/invoices/upload"', dialog[1])
+        self.assertIn('action="/invoices/upload?source=folder"', dialog[1])
+        self.assertIn('name="files" webkitdirectory', dialog[1])
         with self.client.get("/invoices/static/invoice.css") as stylesheet:
             self.assertEqual(stylesheet.status_code, 200)
         with self.client.get("/invoices/static/dashboard.js") as script:

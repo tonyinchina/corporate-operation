@@ -32,11 +32,7 @@
         <h1>发票台账</h1>
         <p class="lead">导入本地发票，集中管理入账状态。</p>
       </div>
-      <form method="post" action="{{ url_for('.scan', **row_url_args) }}" class="import-form">
-        <input type="hidden" name="csrf" value="{{ session.csrf }}">
-        <button type="submit" class="primary">扫描并导入</button>
-        <p>上传归档：<code>{{ archive }}/</code></p>
-      </form>
+      <button type="button" class="primary" id="open-upload" aria-haspopup="dialog" aria-controls="upload-dialog">上传发票</button>
     </div>
   </section>
   <div class="shell workspace">
@@ -56,8 +52,13 @@
       </ul>
     </section>
     {% endif %}
-    <section class="card upload-card" aria-labelledby="upload-heading">
-      <h2 id="upload-heading">上传本地发票</h2>
+    <dialog class="card upload-dialog" id="upload-dialog" aria-labelledby="upload-heading">
+      <div class="upload-dialog-header">
+        <h2 id="upload-heading">上传本地发票</h2>
+        <form method="dialog">
+          <button type="submit" class="secondary" autofocus>关闭</button>
+        </form>
+      </div>
       <p class="muted" id="upload-help">支持单张、多张或整个文件夹（含子目录）。当前允许的扩展名：{{ import_extensions | join('、') }}。识别后逐张分类，确认才入库。每批最多 200 个文件，单个文件不超过 20 MiB。</p>
       <form class="upload-form" method="post" enctype="multipart/form-data" action="{{ url_for('.upload') }}">
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
@@ -69,7 +70,7 @@
         <label>选择文件夹<input type="file" name="files" webkitdirectory multiple required aria-describedby="upload-help"></label>
         <button type="submit" class="primary folder-recognition">识别文件夹</button>
       </form>
-    </section>
+    </dialog>
     <dl class="stats" aria-label="发票统计">
       <div class="card"><dt>全部发票</dt><dd>{{ total }}</dd></div>
       <div class="card"><dt>待入账</dt><dd>{{ total - booked }}</dd></div>
@@ -235,7 +236,7 @@
       {% elif tab_total %}
       <p class="empty">没有符合条件的发票。<a href="{{ url_for('.dashboard', invoice_type=invoice_type, _anchor='invoice-list', **size_url_args) }}">清除筛选</a></p>
       {% else %}
-      <p class="empty">暂无{{ invoice_types[invoice_type] }}发票。将 PDF 放到扫描目录，然后点击「扫描并导入」。</p>
+      <p class="empty">暂无{{ invoice_types[invoice_type] }}发票。点击「上传发票」导入本地文件。</p>
       {% endif %}
     </section>
   </div>

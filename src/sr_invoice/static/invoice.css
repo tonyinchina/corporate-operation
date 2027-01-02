@@ -2,11 +2,12 @@
 .hero-inner { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; padding-block: 80px; }
 .hero .eyebrow a { color: #2997ff; }
 .lead { font-size: clamp(17px, 3vw, 24px); color: #ccc; margin-top: 17px; }
-.import-form { text-align: right; }
-.import-form p { margin-top: 12px; color: #ccc; font-size: 14px; }
-
 .upload-card { margin-bottom: 24px; }
-.upload-card .muted { margin-top: 8px; }
+.upload-card .muted, .upload-dialog .muted { margin-top: 8px; }
+.upload-dialog { width: min(640px, calc(100% - 32px)); max-height: calc(100% - 32px); color: var(--ink); }
+.upload-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.upload-dialog-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.upload-dialog-header h2 { font-size: 24px; }
 .upload-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; margin-top: 16px; }
 .upload-form label { display: grid; min-width: 0; gap: 8px; font-size: 14px; }
 .upload-form > .primary { min-inline-size: 8em; }
@@ -34,7 +35,8 @@
 .invoice-tabs a[aria-current="page"] { border-color: var(--blue); background: var(--parchment); font-weight: 600; }
 .register-head { display: grid; gap: 17px; margin-bottom: 24px; }
 .filters, .booking-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; }
-.filters label { min-width: 0; max-width: min(100%, 256px); }
+.filters > label, .filters > .month-picker { flex: 1 1 136px; min-width: 0; }
+.filters > .month-filter, .filters > .month-picker { flex-basis: 185px; }
 .month-filter:not([hidden]), .filter-search { display: flex; align-items: center; gap: 8px; }
 .month-filter span { white-space: nowrap; }
 .month-filter input { min-width: 0; }
@@ -43,7 +45,8 @@
 .month-picker-year { display: flex; justify-content: space-between; align-items: center; }
 .month-picker-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-block: 8px; }
 .month-picker button[aria-pressed="true"] { color: var(--canvas); background: var(--blue); }
-.filter-search { max-width: 100%; }
+.filter-search { flex-basis: 100%; min-width: 0; }
+.filter-search label { min-width: 0; }
 .filter-search input { width: 248px; max-width: 100%; border-radius: 9999px; }
 .booking-actions button:disabled { opacity: .55; cursor: not-allowed; }
 .booking-status-actions { display: flex; gap: 8px; }
@@ -73,7 +76,6 @@ summary { cursor: pointer; color: var(--blue); font-variant-numeric: tabular-num
 @media (max-width: 600px) {
   .upload-form, .review-card .upload-form { grid-template-columns: 1fr; }
   .hero-inner { flex-direction: column; align-items: flex-start; padding-block: 48px; }
-  .import-form { text-align: left; }
   .stats { gap: 8px; }
   .stats .card, .register { padding: 12px; }
   .stats dd { font-size: 34px; }

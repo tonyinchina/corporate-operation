@@ -1,3 +1,12 @@
+const uploadDialog = document.getElementById('upload-dialog');
+document.getElementById('open-upload').addEventListener('click', () => uploadDialog.showModal());
+uploadDialog.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    uploadDialog.close();
+  }
+});
+
 const pageSize = document.querySelector('.filters select[name="page_size"]');
 pageSize.addEventListener('change', () => pageSize.form.requestSubmit());
 

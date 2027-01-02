@@ -166,7 +166,7 @@ def create_blueprint(database: Path, folder: Path, archive: Path, selection_cach
         row_url_args = {**list_url_args, "page": page} if page > 1 else list_url_args
         return render_template(
             "invoices/dashboard.html", invoices=matched[offset:offset + page_size], total=len(invoices), booked=booked,
-            tab_total=len(tab_invoices), archive=f"{archive.parent.name}/{archive.name}",
+            tab_total=len(tab_invoices),
             filters=filters, filter_url_args=filter_url_args, size_url_args=size_url_args,
             list_url_args=list_url_args, row_url_args=row_url_args, match_total=match_total,
             page=page, page_count=page_count, page_size=page_size, page_sizes=PAGE_SIZES, offset=offset,
